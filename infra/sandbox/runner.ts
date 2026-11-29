@@ -124,8 +124,9 @@ async function confirmQuiescent() {
           if (
             error instanceof Error &&
             "code" in error &&
-            error.code === "ENOENT"
+            (error.code === "ENOENT" || error.code === "ESRCH")
           )
+            // A process can exit after readdir, including while the kernel reads its stat record.
             return "Z";
           throw error;
         }

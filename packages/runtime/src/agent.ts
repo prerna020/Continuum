@@ -36,6 +36,8 @@ export function advanceAgent(
 ) {
   if (!("kind" in result) || result.kind !== action)
     throw new AgentProtocolError("MODEL_INVALID_OUTPUT");
+  if (result.kind === "external_effect")
+    throw new AgentProtocolError("MODEL_INVALID_OUTPUT");
 
   let next: AgentState;
   let nextAction: StepAction | undefined;

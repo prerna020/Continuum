@@ -6,25 +6,23 @@ import type {
   StepAction,
   StepResult,
 } from "@continuum/contracts";
-import { localProjectId, workspaceFixtureId } from "@continuum/contracts";
+import {
+  isEffectFixture,
+  localProjectId,
+  workspaceFixtureId,
+} from "@continuum/contracts";
 import { fixturePlan, initialAgentState, reduceRun } from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
 import type { Database, RunRow, Transaction } from "./scheduler-tx.ts";
 import { appendCheckpoint, listWorkspaceCheckpoints } from "./checkpoints.ts";
+import { markUncertain, runEffects } from "./effects.ts";
+import { RunError } from "./errors.ts";
+import type { ModelTurn } from "@continuum/contracts";
 import type { WorkspaceArtifact } from "./checkpoints.ts";
 
-export class RunError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
+export { RunError } from "./errors.ts";
 
 const route = "POST /v1/runs";
 
@@ -51,7 +49,8 @@ export async function createRun(
   input: CreateRun,
   prepareWorkspace?: () => Promise<WorkspaceArtifact & { agent?: AgentConfig }>,
 ) {
-  const { projectId, task, fixtureId, provider, budget, model } = input;
+  const { projectId, task, fixtureId, provider, budget, model, effectFault } =
+    input;
   const inputHash = [
     projectId,
     task,
@@ -61,6 +60,10 @@ export async function createRun(
     ...(model || budget.maxModelAttempts !== 12
       ? [model ?? null, budget.maxModelAttempts]
       : []),
+    ...(budget.deadlineMs === 600000
+      ? []
+      : [{ deadlineMs: budget.deadlineMs }]),
+    ...(effectFault && effectFault !== "drop_after_apply" ? [effectFault] : []),
   ];
   const hash = createHash("sha256")
     .update(JSON.stringify(inputHash))
@@ -149,8 +152,9 @@ export async function createRun(
 
     const run = (
       await tx.execute<{ id: string }>(sql`
-      INSERT INTO continuum.runs (project_id, task, config_json, budget_json)
-      VALUES (${projectId}, ${task}, ${JSON.stringify({ fixtureId, provider, scriptVersion: 1, agent: workspace?.agent })}::jsonb, ${JSON.stringify(budget)}::jsonb)
+      INSERT INTO continuum.runs (project_id, task, config_json, budget_json, deadline_at)
+      VALUES (${projectId}, ${task}, ${JSON.stringify({ fixtureId, provider, scriptVersion: 1, agent: workspace?.agent, effectFault })}::jsonb,
+              ${JSON.stringify(budget)}::jsonb, clock_timestamp() + ${budget.deadlineMs} * interval '1 millisecond')
       RETURNING id
     `)
     ).rows[0];
@@ -196,6 +200,7 @@ function serializeRun(run: RunRow) {
     createdAt: run.created_at,
     updatedAt: run.updated_at,
     finishedAt: run.finished_at,
+    deadlineAt: run.deadline_at,
   };
 }
 
@@ -265,11 +270,19 @@ export async function getRun(db: Database, ownerId: string, runId: string) {
         endedAt: Date | null;
         errorClass: string | null;
         reservedOutputTokens: number | null;
+        observedUsage: ModelTurn["usage"];
       }>(sql`
         SELECT id AS "attemptId", fence, worker_id AS "workerId", status, started_at AS "startedAt",
-               ended_at AS "endedAt", error_class AS "errorClass", model_output_limit AS "reservedOutputTokens"
+               ended_at AS "endedAt", error_class AS "errorClass", model_output_limit AS "reservedOutputTokens",
+               observed_usage AS "observedUsage"
         FROM continuum.attempts WHERE run_id = ${runId} ORDER BY started_at, id
     `);
+      const reservations = attempts.rows.filter(
+        (attempt) => attempt.reservedOutputTokens !== null,
+      );
+      const observed = reservations.flatMap((attempt) =>
+        attempt.observedUsage ? [attempt.observedUsage] : [],
+      );
       return {
         ...serializeRun(run),
         task: run.task,
@@ -278,6 +291,30 @@ export async function getRun(db: Database, ownerId: string, runId: string) {
         checkpointId: run.current_checkpoint_id,
         steps: steps.rows,
         attempts: attempts.rows,
+        effects: await runEffects(tx, runId),
+        modelUsage: {
+          reservedAttempts: reservations.length,
+          reservedOutputTokens: reservations.reduce(
+            (total, attempt) => total + (attempt.reservedOutputTokens ?? 0),
+            0,
+          ),
+          observed: observed.length
+            ? {
+                inputTokens: observed.reduce(
+                  (total, usage) => total + usage.inputTokens,
+                  0,
+                ),
+                outputTokens: observed.reduce(
+                  (total, usage) => total + usage.outputTokens,
+                  0,
+                ),
+              }
+            : null,
+          uncertainAttempts:
+            run.config_json.provider === "openai-compatible"
+              ? reservations.length - observed.length
+              : 0,
+        },
       };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -319,6 +356,17 @@ export function controlRun(
 ) {
   return transact(db, async (tx) => {
     const run = await ownedRun(tx, ownerId, runId, true);
+    if (type !== "cancel" && run.deadline_at) {
+      const time = await tx.execute<{ expired: boolean }>(sql`
+        SELECT deadline_at <= clock_timestamp() AS expired FROM continuum.runs WHERE id = ${runId}
+      `);
+      if (time.rows[0]?.expired)
+        throw new RunError(
+          409,
+          "DEADLINE_EXCEEDED",
+          "The run deadline has passed.",
+        );
+    }
     const state = runState(run);
     const next = reduceRun(state, { type });
     if (!next)
@@ -338,6 +386,8 @@ export function controlRun(
           UPDATE continuum.attempts SET status = 'CANCELED', ended_at = clock_timestamp()
           WHERE run_id = ${runId} AND status = 'RUNNING'
         `);
+        if (isEffectFixture(run.config_json.fixtureId))
+          await markUncertain(tx, runId);
       }
       await updateRun(tx, run, next, { invalidateFence: type === "cancel" });
       const event =

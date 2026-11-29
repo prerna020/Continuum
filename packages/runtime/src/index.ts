@@ -1,5 +1,6 @@
 import {
   scriptedActions,
+  isEffectFixture,
   terminalStatuses,
   workspaceActions,
   workspaceFixtureId,
@@ -15,7 +16,17 @@ export * from "./agent.ts";
 
 type RunState = { status: RunStatus; pauseRequested: boolean };
 type Action =
-  | { type: "claim" | "pause" | "resume" | "cancel" | "fail" }
+  | {
+      type:
+        | "claim"
+        | "pause"
+        | "resume"
+        | "cancel"
+        | "fail"
+        | "deadline"
+        | "block"
+        | "resolve";
+    }
   | {
       type: "commit";
       final: boolean;
@@ -40,6 +51,16 @@ export function reduceRun(
   }
 
   switch (action.type) {
+    case "deadline":
+      return { status: "FAILED", pauseRequested: false };
+    case "block":
+      if (status === "RUNNING")
+        return { status: "BLOCKED", pauseRequested: false };
+      break;
+    case "resolve":
+      if (status === "BLOCKED")
+        return { status: "QUEUED", pauseRequested: false };
+      break;
     case "claim":
       if (status === "QUEUED" || status === "RECOVERING") {
         return { status: "RUNNING", pauseRequested: false };
@@ -72,6 +93,7 @@ export function reduceRun(
       }
       break;
     case "pause":
+      if (status === "BLOCKED") return undefined;
       if (status === "PAUSED" || pauseRequested) return state;
       return status === "RUNNING"
         ? { status, pauseRequested: true }
@@ -100,6 +122,7 @@ export function executePureStep(
 }
 
 export function fixturePlan(fixtureId: FixtureId) {
+  if (isEffectFixture(fixtureId)) return ["external_effect"] as const;
   return fixtureId === workspaceFixtureId ? workspaceActions : scriptedActions;
 }
 

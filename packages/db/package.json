@@ -5,6 +5,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./runs": "./src/runs.ts",
+    "./effects": "./src/effects.ts",
+    "./mock-effects": "./src/mock-effects.ts",
     "./checkpoints": "./src/checkpoints.ts",
     "./scheduler": "./src/scheduler.ts"
   },

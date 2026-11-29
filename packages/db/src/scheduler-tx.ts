@@ -1,5 +1,6 @@
 import type {
   AgentConfig,
+  EffectFault,
   EventType,
   FixtureId,
   RunStatus,
@@ -26,11 +27,13 @@ export type RunRow = {
     scriptVersion: 1;
     provider: AgentConfig["provider"];
     agent?: AgentConfig;
+    effectFault?: EffectFault;
   };
   budget_json: { maxSteps: number; maxModelAttempts?: number };
   created_at: Date;
   updated_at: Date;
   finished_at: Date | null;
+  deadline_at: Date | null;
 };
 
 export function runState(run: RunRow) {

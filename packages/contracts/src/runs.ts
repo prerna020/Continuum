@@ -1,11 +1,20 @@
 import { z } from "zod";
 import type { FinishResult, ModelTurn } from "./agent.ts";
+import { effectFaultSchema, effectFixtures } from "./effects.ts";
+import type { EffectResult } from "./effects.ts";
 
 export const localOwnerId = "d241b20b-e97c-4e69-8292-7003178b5306";
 export const localProjectId = "855513ba-7d7d-4255-a766-e65112d3e59c";
 export const scriptedFixtureId = "text-analysis";
 export const workspaceFixtureId = "broken-calculator";
-export const fixtureIds = [scriptedFixtureId, workspaceFixtureId] as const;
+export const fixtureIds = [
+  scriptedFixtureId,
+  workspaceFixtureId,
+  ...effectFixtures,
+] as const;
+export function isEffectFixture(fixture: FixtureId) {
+  return effectFixtures.some((candidate) => candidate === fixture);
+}
 
 export function getSandboxImage(value?: string) {
   if (!value) return undefined;
@@ -19,6 +28,7 @@ export const runStatuses = [
   "RUNNING",
   "RECOVERING",
   "PAUSED",
+  "BLOCKED",
   "SUCCEEDED",
   "FAILED",
   "CANCELED",
@@ -37,6 +47,7 @@ export const stepActions = [
   "list_files",
   "read_file",
   "finish",
+  "external_effect",
 ] as const;
 export type FixtureId = (typeof fixtureIds)[number];
 export type WorkspaceAction = (typeof workspaceActions)[number];
@@ -73,6 +84,9 @@ export const eventTypes = [
   "model.completed",
   "tool.intent_recorded",
   "tool.completed",
+  "effect.intent_recorded",
+  "effect.unknown",
+  "effect.resolved",
 ] as const;
 
 export type RunStatus = (typeof runStatuses)[number];
@@ -84,7 +98,7 @@ export function isPureAction(action: StepAction): action is ScriptedAction {
 }
 export type EventType = (typeof eventTypes)[number];
 export type StepResult =
-  { count: number } | SandboxResult | ModelTurn | FinishResult;
+  { count: number } | SandboxResult | ModelTurn | FinishResult | EffectResult;
 export type SandboxAction =
   | { kind: "list_files"; path?: string }
   | { kind: "read_file"; path: string; offset: number; limit: number }
@@ -139,17 +153,23 @@ export const createRunSchema = z
       .string()
       .regex(/^[A-Za-z0-9_./:-]{1,128}$/)
       .optional(),
+    effectFault: effectFaultSchema.optional(),
     budget: z
       .strictObject({
         maxSteps: z.number().int().min(1).max(30),
         maxModelAttempts: z.number().int().min(1).max(12).default(12),
+        deadlineMs: z.number().int().min(1).max(600000).default(600000),
       })
-      .default({ maxSteps: 30, maxModelAttempts: 12 }),
+      .default({ maxSteps: 30, maxModelAttempts: 12, deadlineMs: 600000 }),
   })
   .refine((input) =>
     input.provider === "openai-compatible"
       ? input.fixtureId === workspaceFixtureId
       : input.model === undefined,
+  )
+  .refine(
+    (input) =>
+      input.effectFault === undefined || isEffectFixture(input.fixtureId),
   );
 
 export type CreateRun = z.infer<typeof createRunSchema>;

@@ -29,6 +29,13 @@
       "when": 1795957410923,
       "tag": "0003_agent_loop",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795958561473,
+      "tag": "0004_effect_safety",
+      "breakpoints": true
     }
   ]
 }

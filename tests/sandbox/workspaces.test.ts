@@ -22,6 +22,7 @@ import {
   claimStep,
   commitStep,
   isLiveAttempt,
+  reapDeadline,
   reapExpiredStep,
 } from "@continuum/db/scheduler";
 import type { Claim } from "@continuum/db/scheduler";
@@ -503,6 +504,31 @@ it("rolls back after Docker kills a sandbox during a partial write", async ({
   const after = await listCheckpoints(db, localOwnerId, runId);
   expect(after.items.map((item) => item.stepIndex)).toEqual([-1, 0]);
   expect(after.items[1]?.digest).not.toBe(checkpoint.digest);
+}, 20000);
+
+it("sweeps an attempt container after the active run reaches its deadline", async ({
+  onTestFinished,
+}) => {
+  const { runId, checkpoint } = await create(faultImage);
+  const attempt = await claim();
+  const active = await holdPatch(attempt, checkpoint);
+  onTestFinished(() => active.abort.abort());
+  await pool.query(
+    "UPDATE continuum.runs SET deadline_at = clock_timestamp() WHERE id = $1",
+    [runId],
+  );
+  expect(await isLiveAttempt(db, attempt.attemptId)).toBe(false);
+  expect(await reapDeadline(db)).toBe(true);
+  await runner.sweep((id) => isLiveAttempt(db, id));
+  expect(await active.outcome).toBeInstanceOf(SandboxLostError);
+  expect(await get(runId)).toMatchObject({
+    status: "FAILED",
+    checkpointId: checkpoint.checkpointId,
+    steps: [],
+  });
+  await expect(
+    cli("docker", ["container", "inspect", runner.nameFor(attempt.attemptId)]),
+  ).rejects.toThrow();
 }, 20000);
 
 it("isolates a still-running stale workspace, fences its commit, and sweeps the orphan", async ({

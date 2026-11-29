@@ -308,6 +308,7 @@ it("blocks malformed model output before a tool is enqueued", async ({
       response.setHeader("content-type", "application/json");
       response.end(
         JSON.stringify({
+          usage: { prompt_tokens: 15, completion_tokens: 3 },
           choices: [
             {
               finish_reason: "tool_calls",
@@ -350,6 +351,7 @@ it("blocks malformed model output before a tool is enqueued", async ({
         status: "FAILED",
         errorClass: "MODEL_INVALID_OUTPUT",
         reservedOutputTokens: 512,
+        observedUsage: { inputTokens: 15, outputTokens: 3 },
       },
     ],
   });

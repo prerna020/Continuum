@@ -1,8 +1,15 @@
-import { maxModelOutputTokens, workspaceFixtureId } from "@continuum/contracts";
+import {
+  effectFixtures,
+  isEffectFixture,
+  maxModelOutputTokens,
+  maxStepAttempts,
+  workspaceFixtureId,
+} from "@continuum/contracts";
 import type {
   AttemptStatus,
   AgentConfig,
   ModelFailureCode,
+  ModelTurn,
   FixtureId,
   StepAction,
   StepResult,
@@ -19,6 +26,7 @@ import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
 import type { Database, RunRow, Transaction } from "./scheduler-tx.ts";
 import { appendCheckpoint, getWorkspaceCheckpoint } from "./checkpoints.ts";
 import type { WorkspaceArtifact } from "./checkpoints.ts";
+import { acceptEffect, declareIntent, markUncertain } from "./effects.ts";
 
 export type Claim = {
   runId: string;
@@ -31,6 +39,7 @@ export type Claim = {
   action: StepAction;
   fixtureId: FixtureId;
   checkpointId: string | null;
+  deadlineRemainingMs: number | null;
   agent?: AgentConfig;
   task: string;
 };
@@ -48,7 +57,6 @@ type Attempt = {
   status: AttemptStatus;
   model_output_limit: number | null;
 };
-const maxAttempts = 3;
 const maxActiveLeases = 16;
 class LeaseExpiredDuringCommit extends Error {}
 
@@ -57,6 +65,7 @@ export function claimStep(
   workerId: string,
   leaseMs: number,
   supportsWorkspace = true,
+  supportsEffects = false,
 ): Promise<Claim | undefined> {
   return transact(db, async (tx) => {
     // Only claims take this lock. It makes the global lease cap atomic across workers.
@@ -69,10 +78,14 @@ export function claimStep(
     if (count && count.count >= maxActiveLeases) return;
 
     const run = (
-      await tx.execute<RunRow>(sql`
-      SELECT r.* FROM continuum.runs r JOIN continuum.jobs j ON j.run_id = r.id
+      await tx.execute<RunRow & { remaining_ms: number | null }>(sql`
+      SELECT r.*, CASE WHEN r.deadline_at IS NOT NULL THEN
+        GREATEST(0, EXTRACT(EPOCH FROM r.deadline_at - clock_timestamp()) * 1000)::int END AS remaining_ms
+      FROM continuum.runs r JOIN continuum.jobs j ON j.run_id = r.id
       WHERE r.status IN ('QUEUED', 'RECOVERING') AND j.status = 'PENDING'
         AND (${supportsWorkspace} OR r.config_json->>'fixtureId' <> ${workspaceFixtureId})
+        AND (${supportsEffects} OR r.config_json->>'fixtureId' NOT IN (${effectFixtures[0]}, ${effectFixtures[1]}))
+        AND (r.deadline_at IS NULL OR r.deadline_at > clock_timestamp())
         AND j.available_at <= clock_timestamp()
       ORDER BY j.available_at, j.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
     `)
@@ -94,7 +107,8 @@ export function claimStep(
     const fence = run.current_fence + 1;
     await tx.execute(sql`
       UPDATE continuum.jobs SET status = 'LEASED', fence = ${fence},
-        lease_owner = ${workerId}, lease_expires_at = clock_timestamp() + ${leaseMs} * interval '1 millisecond',
+        lease_owner = ${workerId}, lease_expires_at = LEAST(clock_timestamp() + ${leaseMs} * interval '1 millisecond',
+          (SELECT deadline_at FROM continuum.runs WHERE id = ${run.id})),
         attempt_count = attempt_count + 1, updated_at = clock_timestamp()
       WHERE id = ${job.id}
     `);
@@ -129,6 +143,7 @@ export function claimStep(
       action: job.action,
       fixtureId: run.config_json.fixtureId,
       checkpointId: run.current_checkpoint_id,
+      deadlineRemainingMs: run.remaining_ms,
       agent: run.config_json.agent,
       task: run.task,
     };
@@ -145,7 +160,7 @@ async function lockClaim(tx: Transaction, claim: Claim) {
 
   const job = (
     await tx.execute<{ id: string; expires_at: string | null }>(sql`
-    SELECT id, lease_expires_at::text AS expires_at
+    SELECT id, LEAST(lease_expires_at, (SELECT deadline_at FROM continuum.runs WHERE id = ${run.id}))::text AS expires_at
     FROM continuum.jobs WHERE id = ${claim.jobId} AND run_id = ${run.id}
       AND step_id = ${claim.stepId} FOR UPDATE
   `)
@@ -164,7 +179,9 @@ async function lockClaim(tx: Transaction, claim: Claim) {
 
 function liveLease(claim: Claim) {
   return sql`id = ${claim.jobId} AND status = 'LEASED' AND fence = ${claim.fence}
-    AND lease_owner = ${claim.workerId} AND lease_expires_at > clock_timestamp()`;
+    AND lease_owner = ${claim.workerId} AND lease_expires_at > clock_timestamp()
+    AND EXISTS (SELECT 1 FROM continuum.runs WHERE id = ${claim.runId}
+      AND (deadline_at IS NULL OR deadline_at > clock_timestamp()))`;
 }
 
 export function heartbeat(db: Database, claim: Claim, leaseMs: number) {
@@ -179,7 +196,8 @@ export function heartbeat(db: Database, claim: Claim, leaseMs: number) {
       return false;
 
     const result = await tx.execute(sql`
-      UPDATE continuum.jobs SET lease_expires_at = clock_timestamp() + ${leaseMs} * interval '1 millisecond',
+      UPDATE continuum.jobs SET lease_expires_at = LEAST(clock_timestamp() + ${leaseMs} * interval '1 millisecond',
+          (SELECT deadline_at FROM continuum.runs WHERE id = ${claim.runId})),
         updated_at = clock_timestamp() WHERE ${liveLease(claim)}
     `);
     return result.rowCount === 1;
@@ -191,6 +209,28 @@ async function ensureUnexpired(tx: Transaction, expiresAt: string | null) {
     SELECT ${expiresAt}::timestamptz > clock_timestamp() AS active
   `);
   if (!lease.rows[0]?.active) throw new LeaseExpiredDuringCommit();
+}
+
+export function beginEffect(db: Database, claim: Claim) {
+  return transact(db, async (tx) => {
+    const locked = await lockClaim(tx, claim);
+    if (
+      !locked ||
+      claim.action !== "external_effect" ||
+      !isEffectFixture(locked.run.config_json.fixtureId) ||
+      locked.run.status !== "RUNNING" ||
+      locked.run.current_fence !== claim.fence ||
+      locked.run.next_step_index !== claim.logicalIndex ||
+      locked.attempt.status !== "RUNNING"
+    )
+      return;
+    await ensureUnexpired(tx, locked.expiresAt);
+    const intent = await declareIntent(tx, locked.run, claim);
+    await ensureUnexpired(tx, locked.expiresAt);
+    return intent;
+  }).catch((error: unknown) => {
+    if (!(error instanceof LeaseExpiredDuringCommit)) throw error;
+  });
 }
 
 export function commitStep(
@@ -245,6 +285,15 @@ export function commitStep(
       } else if (result.kind !== "apply_patch" && result.kind !== "run_tests") {
         throw new Error("Unexpected legacy workspace result");
       }
+    } else if (isEffectFixture(run.config_json.fixtureId)) {
+      if (
+        artifact ||
+        claim.action !== "external_effect" ||
+        !("kind" in result) ||
+        result.kind !== "external_effect"
+      ) {
+        throw new Error("Expected a mock effect receipt");
+      }
     } else if (artifact || !("count" in result)) {
       throw new Error("Pure completion has unexpected workspace data");
     }
@@ -269,6 +318,8 @@ export function commitStep(
         lease_expires_at = NULL, updated_at = clock_timestamp() WHERE ${liveLease(claim)}
     `);
     if (!accepted.rowCount) return "stale" as const;
+    if ("kind" in result && result.kind === "external_effect")
+      await acceptEffect(tx, claim, result.receipt);
     const step = await tx.execute(sql`
       UPDATE continuum.steps SET result_json = ${JSON.stringify(result)}::jsonb, committed_at = clock_timestamp()
       WHERE id = ${claim.stepId} AND logical_index = ${run.next_step_index} AND committed_at IS NULL
@@ -276,7 +327,13 @@ export function commitStep(
     if (step.rowCount !== 1)
       throw new Error("Committed step does not match the run cursor");
     await tx.execute(sql`
-      UPDATE continuum.attempts SET status = 'COMMITTED', ended_at = clock_timestamp() WHERE id = ${attempt.id}
+      UPDATE continuum.attempts SET status = 'COMMITTED', ended_at = clock_timestamp(),
+        observed_usage = COALESCE(observed_usage, ${
+          "kind" in result && result.kind === "model" && result.usage
+            ? JSON.stringify(result.usage)
+            : null
+        }::jsonb)
+      WHERE id = ${attempt.id}
     `);
     await updateRun(tx, run, next, { advance: true });
     const eventResult =
@@ -425,16 +482,16 @@ export function reserveModelCall(db: Database, claim: Claim) {
   });
 }
 
-export function retryModelStep(
+export function releaseFailedAttempt(
   db: Database,
   claim: Claim,
-  code: ModelFailureCode,
+  code: ModelFailureCode | "EFFECT_UNAVAILABLE",
 ) {
   return transact(db, async (tx) => {
     const locked = await lockClaim(tx, claim);
     if (
       !locked ||
-      claim.action !== "model" ||
+      (claim.action !== "model" && claim.action !== "external_effect") ||
       locked.run.status !== "RUNNING" ||
       locked.run.current_fence !== claim.fence ||
       locked.attempt.status !== "RUNNING"
@@ -450,6 +507,21 @@ export function retryModelStep(
       `);
     }
   });
+}
+
+export async function recordModelUsage(
+  db: Database,
+  claim: Claim,
+  usage: NonNullable<ModelTurn["usage"]>,
+) {
+  if (claim.action !== "model") return;
+  // Usage is evidence about this dispatch. It cannot move the run cursor or authorize a step.
+  await db.execute(sql`
+    UPDATE continuum.attempts SET observed_usage = ${JSON.stringify(usage)}::jsonb
+    WHERE id = ${claim.attemptId} AND run_id = ${claim.runId} AND job_id = ${claim.jobId}
+      AND worker_id = ${claim.workerId} AND fence = ${claim.fence}
+      AND model_output_limit IS NOT NULL AND observed_usage IS NULL
+  `);
 }
 
 export function failStep(
@@ -498,6 +570,8 @@ export async function isLiveAttempt(db: Database, attemptId: string) {
     SELECT 1 FROM continuum.attempts a JOIN continuum.jobs j ON j.id = a.job_id
     WHERE a.id = ${attemptId} AND a.status = 'RUNNING' AND j.status = 'LEASED'
       AND a.fence = j.fence AND a.worker_id = j.lease_owner AND j.lease_expires_at > clock_timestamp()
+      AND EXISTS (SELECT 1 FROM continuum.runs r WHERE r.id = a.run_id
+        AND (r.deadline_at IS NULL OR r.deadline_at > clock_timestamp()))
   `);
   return result.rowCount === 1;
 }
@@ -508,6 +582,7 @@ export function reapExpiredStep(db: Database, retryBaseMs = 1000) {
       await tx.execute<RunRow>(sql`
       SELECT r.* FROM continuum.runs r JOIN continuum.jobs j ON j.run_id = r.id
       WHERE r.status = 'RUNNING' AND j.status = 'LEASED' AND j.lease_expires_at <= clock_timestamp()
+        AND (r.deadline_at IS NULL OR r.deadline_at > clock_timestamp())
       ORDER BY j.lease_expires_at, j.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
     `)
     ).rows[0];
@@ -520,10 +595,15 @@ export function reapExpiredStep(db: Database, retryBaseMs = 1000) {
     `)
     ).rows[0];
     if (!job) return false;
-    const next = reduceRun(runState(run), {
-      type: "expire",
-      exhausted: job.attempt_count >= maxAttempts,
-    });
+    const exhausted = job.attempt_count >= maxStepAttempts;
+    const uncertain =
+      isEffectFixture(run.config_json.fixtureId) &&
+      (await markUncertain(tx, run.id, !exhausted));
+    const block = uncertain && run.config_json.fixtureId === "effect-unsafe";
+    const next = reduceRun(
+      runState(run),
+      block ? { type: "block" } : { type: "expire", exhausted },
+    );
     if (!next) return false;
 
     const attempt = (
@@ -559,7 +639,7 @@ export function reapExpiredStep(db: Database, retryBaseMs = 1000) {
       await appendEvent(tx, run.id, "run.failed", { code: "RETRY_EXHAUSTED" });
     } else if (next.status === "PAUSED") {
       await appendEvent(tx, run.id, "run.paused");
-    } else {
+    } else if (next.status !== "BLOCKED") {
       await appendEvent(
         tx,
         run.id,
@@ -568,6 +648,33 @@ export function reapExpiredStep(db: Database, retryBaseMs = 1000) {
         job.step_id,
       );
     }
+    return true;
+  });
+}
+
+export function reapDeadline(db: Database) {
+  return transact(db, async (tx) => {
+    const row = (
+      await tx.execute<RunRow>(sql`
+      SELECT * FROM continuum.runs WHERE finished_at IS NULL AND deadline_at <= clock_timestamp()
+      ORDER BY deadline_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+    `)
+    ).rows[0];
+    if (!row) return false;
+    const next = reduceRun(runState(row), { type: "deadline" });
+    if (!next) return false;
+    await tx.execute(sql`
+      UPDATE continuum.jobs SET status = 'FAILED', lease_owner = NULL, lease_expires_at = NULL,
+        updated_at = clock_timestamp() WHERE run_id = ${row.id} AND status IN ('PENDING', 'LEASED')
+    `);
+    await tx.execute(sql`
+      UPDATE continuum.attempts SET status = 'FAILED', error_class = 'DEADLINE_EXCEEDED', ended_at = clock_timestamp()
+      WHERE run_id = ${row.id} AND status = 'RUNNING'
+    `);
+    if (isEffectFixture(row.config_json.fixtureId))
+      await markUncertain(tx, row.id);
+    await updateRun(tx, row, next, { invalidateFence: true });
+    await appendEvent(tx, row.id, "run.failed", { code: "DEADLINE_EXCEEDED" });
     return true;
   });
 }

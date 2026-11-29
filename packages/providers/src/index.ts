@@ -26,10 +26,16 @@ export interface ModelProvider {
 export class ModelProviderError extends Error {
   readonly code: ModelFailureCode;
   readonly retryable: boolean;
-  constructor(code: ModelFailureCode, retryable = false) {
+  readonly usage: ModelTurn["usage"];
+  constructor(
+    code: ModelFailureCode,
+    retryable = false,
+    usage: ModelTurn["usage"] = null,
+  ) {
     super(code);
     this.code = code;
     this.retryable = retryable;
+    this.usage = usage;
   }
 }
 
@@ -241,9 +247,12 @@ const responseSchema = z.object({
       }),
     )
     .length(1),
-  usage: z
-    .object({ prompt_tokens: z.number(), completion_tokens: z.number() })
-    .nullish(),
+});
+const usageEnvelope = z.object({
+  usage: z.object({
+    prompt_tokens: z.number().int().nonnegative().max(10000000),
+    completion_tokens: z.number().int().nonnegative().max(10000000),
+  }),
 });
 
 async function readResponse(response: Response) {
@@ -288,6 +297,7 @@ export function openAiCompatible(settings: RemoteSettings): ModelProvider {
       if (Buffer.byteLength(body) > 96 * 1024)
         throw new ModelProviderError("BUDGET_EXHAUSTED");
       const timeout = AbortSignal.timeout(20000);
+      let usage: ModelTurn["usage"] = null;
       try {
         const response = await fetch(settings.config.endpoint, {
           method: "POST",
@@ -309,7 +319,15 @@ export function openAiCompatible(settings: RemoteSettings): ModelProvider {
             throw new ModelProviderError("MODEL_UNAVAILABLE", true);
           throw new ModelProviderError("MODEL_CONFIG");
         }
-        const parsed = responseSchema.safeParse(await readResponse(response));
+        const raw = await readResponse(response);
+        const observed = usageEnvelope.safeParse(raw);
+        if (observed.success) {
+          usage = {
+            inputTokens: observed.data.usage.prompt_tokens,
+            outputTokens: observed.data.usage.completion_tokens,
+          };
+        }
+        const parsed = responseSchema.safeParse(raw);
         const row = parsed.success && parsed.data.choices[0];
         if (!row) throw new ModelProviderError("MODEL_INVALID_OUTPUT");
         const calls = row.message.tool_calls.map((call) => {
@@ -330,20 +348,15 @@ export function openAiCompatible(settings: RemoteSettings): ModelProvider {
             throw new ModelProviderError("MODEL_INVALID_OUTPUT");
           }
         });
-        const usage = parsed.success ? parsed.data.usage : null;
         return parseTurn({
           kind: "model",
           text: row.message.content ?? null,
           calls,
-          usage: usage
-            ? {
-                inputTokens: usage.prompt_tokens,
-                outputTokens: usage.completion_tokens,
-              }
-            : null,
+          usage,
         });
       } catch (error) {
-        if (error instanceof ModelProviderError) throw error;
+        if (error instanceof ModelProviderError)
+          throw new ModelProviderError(error.code, error.retryable, usage);
         input.signal.throwIfAborted();
         throw new ModelProviderError(
           timeout.aborted ? "MODEL_TIMEOUT" : "MODEL_UNAVAILABLE",

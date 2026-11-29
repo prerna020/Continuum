@@ -5,7 +5,14 @@ import {
   runStatuses,
   stepActions,
 } from "@continuum/contracts";
-import type { AgentConfig, FixtureId, StepResult } from "@continuum/contracts";
+import type {
+  AgentConfig,
+  EffectFault,
+  EffectReceipt,
+  FixtureId,
+  ModelTurn,
+  StepResult,
+} from "@continuum/contracts";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import {
@@ -22,7 +29,7 @@ import {
   uuid,
   boolean,
 } from "drizzle-orm/pg-core";
-import { continuum } from "./schema.ts";
+import { continuum, mock } from "./schema.ts";
 
 const runStatus = continuum.enum("run_status", runStatuses);
 const stepAction = continuum.enum("scripted_action", stepActions);
@@ -66,16 +73,27 @@ export const runs = continuum.table(
         fixtureId: FixtureId;
         scriptVersion: 1;
         agent?: AgentConfig;
+        effectFault?: EffectFault;
       }>()
       .notNull(),
     budgetJson: jsonb("budget_json")
-      .$type<{ maxSteps: number; maxModelAttempts?: number }>()
+      .$type<{
+        maxSteps: number;
+        maxModelAttempts?: number;
+        deadlineMs?: number;
+      }>()
       .notNull(),
     createdAt: time("created_at").notNull().defaultNow(),
     updatedAt: time("updated_at").notNull().defaultNow(),
     finishedAt: time("finished_at"),
+    deadlineAt: time("deadline_at"),
   },
   (table) => [
+    index("runs_active_deadline")
+      .on(table.deadlineAt)
+      .where(
+        sql`${table.finishedAt} IS NULL AND ${table.deadlineAt} IS NOT NULL`,
+      ),
     index("runs_project_created").on(
       table.projectId,
       table.createdAt.desc(),
@@ -168,6 +186,8 @@ export const attempts = continuum.table(
     endedAt: time("ended_at"),
     errorClass: text("error_class"),
     modelOutputLimit: integer("model_output_limit"),
+    observedUsage:
+      jsonb("observed_usage").$type<NonNullable<ModelTurn["usage"]>>(),
   },
   (table) => [
     unique().on(table.jobId, table.fence),
@@ -281,6 +301,57 @@ export const checkpoints = continuum.table(
     check(
       "checkpoints_image_digest",
       sql`${table.imageDigest} ~ '^sha256:[a-f0-9]{64}$'`,
+    ),
+  ],
+);
+
+export const effects = continuum.table(
+  "effects",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    runId: uuid("run_id").notNull(),
+    stepId: uuid("step_id").notNull().unique(),
+    key: text("effect_key").notNull().unique(),
+    requestHash: text("request_hash").notNull(),
+    generation: integer().notNull().default(1),
+    policy: text().notNull(),
+    fault: text().notNull(),
+    status: text().notNull(),
+    receipt: jsonb().$type<EffectReceipt>(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.runId, table.stepId],
+      foreignColumns: [steps.runId, steps.id],
+    }),
+    index("effects_run").on(table.runId),
+    check(
+      "effects_status",
+      sql`${table.status} IN ('READY', 'INTENT', 'UNKNOWN', 'APPLIED')
+    AND (${table.status} = 'APPLIED') = (${table.receipt} IS NOT NULL)
+    AND ${table.policy} IN ('idempotent', 'unsafe') AND ${table.generation} BETWEEN 1 AND 3`,
+    ),
+  ],
+);
+
+export const mockEffects = mock.table(
+  "effects",
+  {
+    key: text().primaryKey(),
+    requestHash: text("request_hash").notNull(),
+    generation: integer().notNull(),
+    policy: text().notNull(),
+    sealed: boolean().notNull().default(false),
+    dispatchCount: integer("dispatch_count").notNull().default(0),
+    applicationCount: integer("application_count").notNull().default(0),
+    receipt: jsonb().$type<EffectReceipt>(),
+  },
+  (table) => [
+    check(
+      "mock_effect_counts",
+      sql`${table.generation} BETWEEN 1 AND 3
+    AND ${table.dispatchCount} >= ${table.applicationCount} AND ${table.applicationCount} >= 0
+    AND (${table.receipt} IS NOT NULL) = (${table.applicationCount} > 0)`,
     ),
   ],
 );

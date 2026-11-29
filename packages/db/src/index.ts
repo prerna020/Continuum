@@ -41,7 +41,7 @@ export async function isDatabaseReady(
     SELECT EXISTS (
       SELECT 1 FROM pg_attribute
       WHERE attrelid = to_regclass(${`${continuum.schemaName}.attempts`})
-        AND attname = 'model_output_limit' AND NOT attisdropped
+        AND attname = 'observed_usage' AND NOT attisdropped
     ) AS ready
   `);
 
