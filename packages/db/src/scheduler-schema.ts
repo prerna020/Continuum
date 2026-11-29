@@ -1,0 +1,218 @@
+import {
+  attemptStatuses,
+  eventTypes,
+  jobStatuses,
+  runStatuses,
+  scriptedActions,
+} from "@continuum/contracts";
+import type { StepResult } from "@continuum/contracts";
+import { sql } from "drizzle-orm";
+import {
+  check,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid,
+  boolean,
+} from "drizzle-orm/pg-core";
+import { continuum } from "./schema.ts";
+
+const runStatus = continuum.enum("run_status", runStatuses);
+const stepAction = continuum.enum("scripted_action", scriptedActions);
+const jobStatus = continuum.enum("job_status", jobStatuses);
+const attemptStatus = continuum.enum("attempt_status", attemptStatuses);
+const eventType = continuum.enum("event_type", eventTypes);
+const time = (name: string) => timestamp(name, { withTimezone: true });
+
+export { runStatus, stepAction, jobStatus, attemptStatus, eventType };
+
+export const projects = continuum.table(
+  "projects",
+  {
+    id: uuid().primaryKey(),
+    ownerId: uuid("owner_id").notNull(),
+    name: text().notNull(),
+    createdAt: time("created_at").notNull().defaultNow(),
+  },
+  (table) => [unique().on(table.ownerId, table.id)],
+);
+
+export const runs = continuum.table(
+  "runs",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id),
+    task: text().notNull(),
+    status: runStatus().notNull().default("QUEUED"),
+    pauseRequested: boolean("pause_requested").notNull().default(false),
+    nextStepIndex: integer("next_step_index").notNull().default(0),
+    currentFence: integer("current_fence").notNull().default(0),
+    nextEventSeq: integer("next_event_seq").notNull().default(1),
+    configJson: jsonb("config_json")
+      .$type<{ provider: "scripted"; fixtureId: string; scriptVersion: 1 }>()
+      .notNull(),
+    budgetJson: jsonb("budget_json").$type<{ maxSteps: number }>().notNull(),
+    createdAt: time("created_at").notNull().defaultNow(),
+    updatedAt: time("updated_at").notNull().defaultNow(),
+    finishedAt: time("finished_at"),
+  },
+  (table) => [
+    index("runs_project_created").on(
+      table.projectId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    check(
+      "runs_cursor_nonnegative",
+      sql`${table.nextStepIndex} >= 0 AND ${table.currentFence} >= 0 AND ${table.nextEventSeq} > 0`,
+    ),
+    check(
+      "runs_pause_running",
+      sql`NOT ${table.pauseRequested} OR ${table.status} = 'RUNNING'`,
+    ),
+    check(
+      "runs_finished_terminal",
+      sql`(${table.finishedAt} IS NOT NULL) = (${table.status} IN ('SUCCEEDED', 'FAILED', 'CANCELED'))`,
+    ),
+  ],
+);
+
+export const steps = continuum.table(
+  "steps",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id),
+    logicalIndex: integer("logical_index").notNull(),
+    action: stepAction().notNull(),
+    resultJson: jsonb("result_json").$type<StepResult>(),
+    committedAt: time("committed_at"),
+  },
+  (table) => [
+    unique().on(table.runId, table.logicalIndex),
+    unique().on(table.runId, table.id),
+    check("steps_index_nonnegative", sql`${table.logicalIndex} >= 0`),
+    check(
+      "steps_result_atomic",
+      sql`(${table.resultJson} IS NOT NULL) = (${table.committedAt} IS NOT NULL)`,
+    ),
+  ],
+);
+
+export const jobs = continuum.table(
+  "jobs",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    runId: uuid("run_id").notNull(),
+    stepId: uuid("step_id").notNull().unique(),
+    status: jobStatus().notNull().default("PENDING"),
+    availableAt: time("available_at").notNull().defaultNow(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    leaseOwner: uuid("lease_owner"),
+    leaseExpiresAt: time("lease_expires_at"),
+    fence: integer().notNull().default(0),
+    updatedAt: time("updated_at").notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.runId, table.stepId],
+      foreignColumns: [steps.runId, steps.id],
+    }),
+    unique().on(table.runId, table.id),
+    uniqueIndex("jobs_one_active_per_run")
+      .on(table.runId)
+      .where(sql`${table.status} IN ('PENDING', 'LEASED')`),
+    index("jobs_pending_available")
+      .on(table.availableAt, table.id)
+      .where(sql`${table.status} = 'PENDING'`),
+    index("jobs_leased_expiry")
+      .on(table.leaseExpiresAt)
+      .where(sql`${table.status} = 'LEASED'`),
+    check(
+      "jobs_lease_shape",
+      sql`(${table.status} = 'LEASED') = (${table.leaseOwner} IS NOT NULL) AND (${table.leaseOwner} IS NULL) = (${table.leaseExpiresAt} IS NULL)`,
+    ),
+  ],
+);
+
+export const attempts = continuum.table(
+  "attempts",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    jobId: uuid("job_id").notNull(),
+    runId: uuid("run_id").notNull(),
+    fence: integer().notNull(),
+    workerId: uuid("worker_id").notNull(),
+    status: attemptStatus().notNull().default("RUNNING"),
+    startedAt: time("started_at").notNull().defaultNow(),
+    endedAt: time("ended_at"),
+    errorClass: text("error_class"),
+  },
+  (table) => [
+    unique().on(table.jobId, table.fence),
+    unique().on(table.runId, table.id),
+    foreignKey({
+      columns: [table.runId, table.jobId],
+      foreignColumns: [jobs.runId, jobs.id],
+    }),
+    index("attempts_run_started").on(table.runId, table.startedAt, table.id),
+    check(
+      "attempts_ended",
+      sql`(${table.status} = 'RUNNING') = (${table.endedAt} IS NULL)`,
+    ),
+  ],
+);
+
+export const events = continuum.table(
+  "events",
+  {
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id),
+    seq: integer().notNull(),
+    kind: eventType().notNull(),
+    schemaVersion: integer("schema_version").notNull().default(1),
+    stepId: uuid("step_id"),
+    attemptId: uuid("attempt_id"),
+    payloadJson: jsonb("payload_json").notNull(),
+    createdAt: time("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.runId, table.seq] }),
+    foreignKey({
+      columns: [table.runId, table.stepId],
+      foreignColumns: [steps.runId, steps.id],
+    }),
+    foreignKey({
+      columns: [table.runId, table.attemptId],
+      foreignColumns: [attempts.runId, attempts.id],
+    }),
+    check("events_positive_sequence", sql`${table.seq} > 0`),
+  ],
+);
+
+export const idempotencyRequests = continuum.table(
+  "idempotency_requests",
+  {
+    ownerId: uuid("owner_id").notNull(),
+    routeScope: text("route_scope").notNull(),
+    key: text().notNull(),
+    requestHash: text("request_hash").notNull(),
+    resourceId: uuid("resource_id")
+      .notNull()
+      .references(() => runs.id),
+    createdAt: time("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.ownerId, table.routeScope, table.key] }),
+  ],
+);

@@ -1,0 +1,9 @@
+{
+  "name": "@continuum/worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@continuum/db": "workspace:*",
+    "@continuum/runtime": "workspace:*"
+  }
+}

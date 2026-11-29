@@ -38,7 +38,7 @@ export async function isDatabaseReady(
   db: ReturnType<typeof createDatabase>["db"],
 ) {
   const result = await db.execute<{ ready: boolean }>(sql`
-    SELECT to_regnamespace(${continuum.schemaName}) IS NOT NULL AS ready
+    SELECT to_regclass(${`${continuum.schemaName}.jobs`}) IS NOT NULL AS ready
   `);
 
   return result.rows[0]?.ready === true;

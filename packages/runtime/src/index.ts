@@ -1,0 +1,82 @@
+import { terminalStatuses } from "@continuum/contracts";
+import type {
+  RunStatus,
+  ScriptedAction,
+  StepResult,
+} from "@continuum/contracts";
+
+type RunState = { status: RunStatus; pauseRequested: boolean };
+type Action =
+  | { type: "claim" | "pause" | "resume" | "cancel" }
+  | { type: "commit"; final: boolean; budgetExhausted: boolean }
+  | { type: "expire"; exhausted: boolean };
+
+export function isTerminal(status: RunStatus) {
+  return terminalStatuses.some((terminal) => terminal === status);
+}
+
+export function reduceRun(
+  state: RunState,
+  action: Action,
+): RunState | undefined {
+  const { status, pauseRequested } = state;
+  if (isTerminal(status)) {
+    return action.type === "cancel" && status === "CANCELED"
+      ? state
+      : undefined;
+  }
+
+  switch (action.type) {
+    case "claim":
+      if (status === "QUEUED" || status === "RECOVERING") {
+        return { status: "RUNNING", pauseRequested: false };
+      }
+      break;
+    case "commit":
+      if (status === "RUNNING") {
+        if (action.final) return { status: "SUCCEEDED", pauseRequested: false };
+        if (action.budgetExhausted)
+          return { status: "FAILED", pauseRequested: false };
+        return {
+          status: pauseRequested ? "PAUSED" : "QUEUED",
+          pauseRequested: false,
+        };
+      }
+      break;
+    case "expire":
+      if (status === "RUNNING") {
+        if (action.exhausted)
+          return { status: "FAILED", pauseRequested: false };
+        return {
+          status: pauseRequested ? "PAUSED" : "RECOVERING",
+          pauseRequested: false,
+        };
+      }
+      break;
+    case "pause":
+      if (status === "PAUSED" || pauseRequested) return state;
+      return status === "RUNNING"
+        ? { status, pauseRequested: true }
+        : { status: "PAUSED", pauseRequested: false };
+    case "resume":
+      if (status === "PAUSED")
+        return { status: "QUEUED", pauseRequested: false };
+      break;
+    case "cancel":
+      return { status: "CANCELED", pauseRequested: false };
+  }
+}
+
+export function executePureStep(
+  action: ScriptedAction,
+  task: string,
+): StepResult {
+  switch (action) {
+    case "word_count":
+      return { count: task.split(/\s+/u).length };
+    case "character_count":
+      return { count: Array.from(task).length };
+    case "line_count":
+      return { count: task.split(/\r\n|\n|\r/u).length };
+  }
+}

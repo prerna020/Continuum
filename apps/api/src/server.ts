@@ -1,8 +1,12 @@
 import { buildApp } from "./app.ts";
-import { loadApiConfig } from "./config.ts";
+import { getApiToken, loadApiConfig } from "./config.ts";
 
 const config = loadApiConfig(process.env);
-const app = buildApp(config.databaseUrl, { level: config.logLevel });
+const app = buildApp(
+  config.databaseUrl,
+  { level: config.logLevel },
+  getApiToken(process.env.API_AUTH_TOKEN),
+);
 
 async function shutdown() {
   try {

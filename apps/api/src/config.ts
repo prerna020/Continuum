@@ -22,3 +22,16 @@ export function loadApiConfig(env: NodeJS.ProcessEnv) {
     logLevel: settings.data.LOG_LEVEL,
   };
 }
+
+export function getApiToken(value: string | undefined) {
+  if (
+    !value ||
+    value === "replace-with-generated-local-api-token" ||
+    !/^[!-~]{32,256}$/.test(value)
+  ) {
+    throw new Error(
+      "Set API_AUTH_TOKEN to a generated token with 32 to 256 printable non-whitespace characters.",
+    );
+  }
+  return value;
+}

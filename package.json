@@ -9,6 +9,7 @@
   "scripts": {
     "dev:api": "node --env-file=.env --watch apps/api/src/server.ts",
     "start:api": "node --env-file=.env apps/api/src/server.ts",
+    "start:worker": "node --env-file=.env apps/worker/src/main.ts",
     "dev:web": "pnpm --filter @continuum/web dev",
     "build": "pnpm --filter @continuum/web build",
     "start:web": "pnpm --filter @continuum/web start",
@@ -22,6 +23,8 @@
   },
   "devDependencies": {
     "@continuum/contracts": "workspace:*",
+    "@continuum/db": "workspace:*",
+    "@continuum/runtime": "workspace:*",
     "@types/node": "24.19.4",
     "eslint": "10.16.0",
     "prettier": "3.10.1",

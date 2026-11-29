@@ -2,12 +2,14 @@ import { livenessSchema, readinessSchema } from "@continuum/contracts";
 import { createDatabase, isDatabaseReady } from "@continuum/db";
 import Fastify from "fastify";
 import type { FastifyServerOptions } from "fastify";
+import { runRoutes } from "./runs.ts";
 
 export function buildApp(
   databaseUrl: string,
   logger: FastifyServerOptions["logger"] = false,
+  token?: string,
 ) {
-  const app = Fastify({ logger });
+  const app = Fastify({ logger, bodyLimit: 32 * 1024 });
   const { db, pool } = createDatabase(databaseUrl, 2000);
 
   pool.on("error", () => app.log.warn("Idle PostgreSQL connection failed"));
@@ -31,5 +33,6 @@ export function buildApp(
       .send(readinessSchema.parse({ status: "unavailable" }));
   });
 
+  app.register(runRoutes, { prefix: "/v1", db, token });
   return app;
 }

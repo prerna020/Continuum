@@ -1,0 +1,278 @@
+import type {
+  AttemptStatus,
+  CreateRun,
+  RunEvent,
+  ScriptedAction,
+  StepResult,
+} from "@continuum/contracts";
+import { localProjectId, scriptedActions } from "@continuum/contracts";
+import { reduceRun } from "@continuum/runtime";
+import { sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
+import type { Database, RunRow, Transaction } from "./scheduler-tx.ts";
+
+export class RunError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const route = "POST /v1/runs";
+
+export async function enqueueStep(
+  tx: Transaction,
+  runId: string,
+  index: number,
+  action: ScriptedAction,
+) {
+  await tx.execute(sql`
+    WITH step AS (
+      INSERT INTO continuum.steps (run_id, logical_index, action)
+      VALUES (${runId}, ${index}, ${action})
+      RETURNING id
+    )
+    INSERT INTO continuum.jobs (run_id, step_id) SELECT ${runId}::uuid, id FROM step
+  `);
+}
+
+export function createRun(
+  db: Database,
+  ownerId: string,
+  key: string,
+  input: CreateRun,
+) {
+  const { projectId, task, fixtureId, provider, budget } = input;
+  const hash = createHash("sha256")
+    .update(
+      JSON.stringify([projectId, task, fixtureId, provider, budget.maxSteps]),
+    )
+    .digest("hex");
+
+  return transact(db, async (tx) => {
+    // Serialize each owner's creations for both idempotency and the queued-run limit.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`continuum:create:${ownerId}`}, 0))`,
+    );
+    const previous = (
+      await tx.execute<{ resource_id: string; request_hash: string }>(sql`
+      SELECT resource_id, request_hash FROM continuum.idempotency_requests
+      WHERE owner_id = ${ownerId} AND route_scope = ${route} AND key = ${key}
+    `)
+    ).rows[0];
+    if (previous) {
+      if (previous.request_hash !== hash) {
+        throw new RunError(
+          409,
+          "IDEMPOTENCY_CONFLICT",
+          "The key is already associated with a different request.",
+        );
+      }
+      return {
+        runId: previous.resource_id,
+        status: "QUEUED" as const,
+        checkpointId: null,
+      };
+    }
+
+    if (projectId !== localProjectId)
+      throw new RunError(404, "NOT_FOUND", "Project not found.");
+    await tx.execute(sql`
+      INSERT INTO continuum.projects (id, owner_id, name)
+      VALUES (${projectId}, ${ownerId}, 'Local project') ON CONFLICT (id) DO NOTHING
+    `);
+    const project = await tx.execute(sql`
+      SELECT id FROM continuum.projects WHERE id = ${projectId} AND owner_id = ${ownerId}
+    `);
+    if (!project.rowCount)
+      throw new RunError(404, "NOT_FOUND", "Project not found.");
+
+    const count = (
+      await tx.execute<{ count: number }>(sql`
+      SELECT count(*)::int AS count FROM continuum.runs
+      WHERE project_id = ${projectId} AND finished_at IS NULL
+    `)
+    ).rows[0];
+    if (count && count.count >= 1000)
+      throw new RunError(429, "QUOTA", "The active run limit was reached.");
+
+    const run = (
+      await tx.execute<{ id: string }>(sql`
+      INSERT INTO continuum.runs (project_id, task, config_json, budget_json)
+      VALUES (${projectId}, ${task}, ${JSON.stringify({ fixtureId, provider, scriptVersion: 1 })}::jsonb, ${JSON.stringify(budget)}::jsonb)
+      RETURNING id
+    `)
+    ).rows[0];
+    if (!run) throw new Error("Run insertion returned no row");
+    await enqueueStep(tx, run.id, 0, scriptedActions[0]);
+    await appendEvent(tx, run.id, "run.created", { fixtureId, provider });
+    await tx.execute(sql`
+      INSERT INTO continuum.idempotency_requests (owner_id, route_scope, key, request_hash, resource_id)
+      VALUES (${ownerId}, ${route}, ${key}, ${hash}, ${run.id})
+    `);
+    return { runId: run.id, status: "QUEUED" as const, checkpointId: null };
+  });
+}
+
+function serializeRun(run: RunRow) {
+  return {
+    runId: run.id,
+    projectId: run.project_id,
+    status: run.status,
+    pauseRequested: run.pause_requested,
+    nextStepIndex: run.next_step_index,
+    createdAt: run.created_at,
+    updatedAt: run.updated_at,
+    finishedAt: run.finished_at,
+  };
+}
+
+export async function listRuns(
+  db: Database,
+  ownerId: string,
+  options: { status?: RunRow["status"]; cursor?: string; limit: number },
+) {
+  const { status, cursor, limit } = options;
+  const cursorFilter = cursor
+    ? sql`AND (r.created_at, r.id) < (
+    SELECT c.created_at, c.id FROM continuum.runs c JOIN continuum.projects p ON p.id = c.project_id
+    WHERE c.id = ${cursor} AND p.owner_id = ${ownerId}
+  )`
+    : sql.empty();
+  const rows = (
+    await db.execute<RunRow>(sql`
+    SELECT r.* FROM continuum.runs r JOIN continuum.projects p ON p.id = r.project_id
+    WHERE p.owner_id = ${ownerId} ${status ? sql`AND r.status = ${status}` : sql.empty()} ${cursorFilter}
+    ORDER BY r.created_at DESC, r.id DESC LIMIT ${limit + 1}
+  `)
+  ).rows;
+  const items = rows.slice(0, limit).map(serializeRun);
+  return {
+    items,
+    nextCursor: rows.length > limit ? items.at(-1)?.runId : null,
+  };
+}
+
+async function ownedRun(
+  db: Database | Transaction,
+  ownerId: string,
+  runId: string,
+  lock = false,
+) {
+  const run = (
+    await db.execute<RunRow>(sql`
+    SELECT r.* FROM continuum.runs r JOIN continuum.projects p ON p.id = r.project_id
+    WHERE r.id = ${runId} AND p.owner_id = ${ownerId}
+    ${lock ? sql`FOR UPDATE OF r` : sql.empty()}
+  `)
+  ).rows[0];
+  if (!run) throw new RunError(404, "NOT_FOUND", "Run not found.");
+  return run;
+}
+
+export async function getRun(db: Database, ownerId: string, runId: string) {
+  return db.transaction(
+    async (tx) => {
+      const run = await ownedRun(tx, ownerId, runId);
+      const steps = await tx.execute<{
+        stepId: string;
+        logicalIndex: number;
+        action: ScriptedAction;
+        result: StepResult;
+        committedAt: Date;
+      }>(sql`
+        SELECT id AS "stepId", logical_index AS "logicalIndex", action, result_json AS result, committed_at AS "committedAt"
+        FROM continuum.steps WHERE run_id = ${runId} AND committed_at IS NOT NULL ORDER BY logical_index
+      `);
+      const attempts = await tx.execute<{
+        attemptId: string;
+        fence: number;
+        workerId: string;
+        status: AttemptStatus;
+        startedAt: Date;
+        endedAt: Date | null;
+        errorClass: string | null;
+      }>(sql`
+        SELECT id AS "attemptId", fence, worker_id AS "workerId", status, started_at AS "startedAt",
+               ended_at AS "endedAt", error_class AS "errorClass"
+        FROM continuum.attempts WHERE run_id = ${runId} ORDER BY started_at, id
+    `);
+      return {
+        ...serializeRun(run),
+        task: run.task,
+        config: run.config_json,
+        budget: run.budget_json,
+        checkpointId: null,
+        steps: steps.rows,
+        attempts: attempts.rows,
+      };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+export async function listEvents(
+  db: Database,
+  ownerId: string,
+  runId: string,
+  after: number,
+  limit: number,
+) {
+  await ownedRun(db, ownerId, runId);
+  const rows = (
+    await db.execute<RunEvent>(sql`
+    SELECT run_id AS "runId", seq, kind AS type, schema_version AS "schemaVersion",
+           step_id AS "stepId", attempt_id AS "attemptId", payload_json AS payload, created_at AS timestamp
+    FROM continuum.events WHERE run_id = ${runId} AND seq > ${after} ORDER BY seq LIMIT ${limit}
+  `)
+  ).rows;
+  return { items: rows, cursor: rows.at(-1)?.seq ?? after };
+}
+
+export function controlRun(
+  db: Database,
+  ownerId: string,
+  runId: string,
+  type: "pause" | "resume" | "cancel",
+) {
+  return transact(db, async (tx) => {
+    const run = await ownedRun(tx, ownerId, runId, true);
+    const state = runState(run);
+    const next = reduceRun(state, { type });
+    if (!next)
+      throw new RunError(409, "STATE_CONFLICT", `Cannot ${type} this run.`);
+
+    if (
+      next.status !== state.status ||
+      next.pauseRequested !== state.pauseRequested
+    ) {
+      if (type === "cancel") {
+        await tx.execute(sql`
+          UPDATE continuum.jobs SET status = 'CANCELED', lease_owner = NULL, lease_expires_at = NULL,
+                                     updated_at = clock_timestamp()
+          WHERE run_id = ${runId} AND status IN ('PENDING', 'LEASED')
+        `);
+        await tx.execute(sql`
+          UPDATE continuum.attempts SET status = 'CANCELED', ended_at = clock_timestamp()
+          WHERE run_id = ${runId} AND status = 'RUNNING'
+        `);
+      }
+      await updateRun(tx, run, next, { invalidateFence: type === "cancel" });
+      const event =
+        type === "cancel"
+          ? "run.canceled"
+          : type === "resume"
+            ? "run.resumed"
+            : next.pauseRequested
+              ? "run.pause_requested"
+              : "run.paused";
+      await appendEvent(tx, runId, event);
+    }
+    return { runId, ...next };
+  });
+}

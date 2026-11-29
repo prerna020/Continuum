@@ -11,6 +11,12 @@ importers:
       '@continuum/contracts':
         specifier: workspace:*
         version: link:packages/contracts
+      '@continuum/db':
+        specifier: workspace:*
+        version: link:packages/db
+      '@continuum/runtime':
+        specifier: workspace:*
+        version: link:packages/runtime
       '@types/node':
         specifier: 24.19.4
         version: 24.19.4
@@ -70,6 +76,15 @@ importers:
         specifier: 4.3.5
         version: 4.3.5
 
+  apps/worker:
+    dependencies:
+      '@continuum/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@continuum/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+
   packages/contracts:
     dependencies:
       zod:
@@ -78,6 +93,12 @@ importers:
 
   packages/db:
     dependencies:
+      '@continuum/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@continuum/runtime':
+        specifier: workspace:*
+        version: link:../runtime
       drizzle-orm:
         specifier: 0.45.4
         version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)
@@ -91,6 +112,12 @@ importers:
       drizzle-kit:
         specifier: 0.31.11
         version: 0.31.11
+
+  packages/runtime:
+    dependencies:
+      '@continuum/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
 packages:
 

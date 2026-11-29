@@ -6,7 +6,7 @@
     "types": ["node"]
   },
   "include": [
-    "apps/api/src/**/*.ts",
+    "apps/*/src/**/*.ts",
     "packages/**/*.ts",
     "tests/**/*.ts",
     "vitest.config.ts"
