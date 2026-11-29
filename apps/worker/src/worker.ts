@@ -1,6 +1,7 @@
 import type { createDatabase } from "@continuum/db";
 import { ArtifactError } from "@continuum/artifacts";
-import type { StepResult } from "@continuum/contracts";
+import { isPureAction } from "@continuum/contracts";
+import type { ModelFailureCode, StepResult } from "@continuum/contracts";
 import type { WorkspaceArtifact } from "@continuum/db/checkpoints";
 import { SandboxPolicyError } from "@continuum/sandbox";
 import {
@@ -9,9 +10,11 @@ import {
   failStep,
   heartbeat,
   reapExpiredStep,
+  retryModelStep,
 } from "@continuum/db/scheduler";
 import type { Claim } from "@continuum/db/scheduler";
-import { executePureStep } from "@continuum/runtime";
+import { AgentProtocolError, executePureStep } from "@continuum/runtime";
+import { ModelProviderError } from "@continuum/providers";
 import { setTimeout as delay } from "node:timers/promises";
 import type { workspaceExecutor } from "./workspace.ts";
 
@@ -66,9 +69,10 @@ async function processClaim(
 
   let outcome:
     | { result: StepResult; artifact?: WorkspaceArtifact }
-    | { code: "ARTIFACT_CORRUPT" | "SANDBOX_POLICY" };
+    | { code: "ARTIFACT_CORRUPT" | "SANDBOX_POLICY" | ModelFailureCode }
+    | { retry: ModelFailureCode };
   try {
-    if (claim.action === "apply_patch" || claim.action === "run_tests") {
+    if (!isPureAction(claim.action)) {
       if (!options.workspace) throw new Error("Worker has no workspace runner");
       outcome = await options.workspace.execute(claim, signal);
     } else {
@@ -79,7 +83,12 @@ async function processClaim(
       };
     }
   } catch (error) {
-    if (error instanceof ArtifactError) outcome = { code: "ARTIFACT_CORRUPT" };
+    if (error instanceof ModelProviderError)
+      outcome = error.retryable ? { retry: error.code } : { code: error.code };
+    else if (error instanceof AgentProtocolError)
+      outcome = { code: error.code };
+    else if (error instanceof ArtifactError)
+      outcome = { code: "ARTIFACT_CORRUPT" };
     else if (error instanceof SandboxPolicyError)
       outcome = { code: "SANDBOX_POLICY" };
     else throw error;
@@ -89,6 +98,10 @@ async function processClaim(
   }
 
   if (leaseLost || options.signal.aborted) return;
+  if ("retry" in outcome) {
+    await retryModelStep(db, claim, outcome.retry);
+    return;
+  }
   if ("code" in outcome) {
     await failStep(db, claim, outcome.code);
     return;

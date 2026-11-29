@@ -7,6 +7,7 @@ import {
   runIdSchema,
 } from "@continuum/contracts";
 import { artifactStore, calculatorFixture } from "@continuum/artifacts";
+import type { AgentConfig } from "@continuum/contracts";
 import type { createDatabase } from "@continuum/db";
 import {
   controlRun,
@@ -29,7 +30,8 @@ export const runRoutes: FastifyPluginAsync<{
   db: ReturnType<typeof createDatabase>["db"];
   token?: string;
   workspace?: { imageDigest: string; root?: string };
-}> = async (app, { db, token, workspace }) => {
+  remote?: Extract<AgentConfig, { provider: "openai-compatible" }>;
+}> = async (app, { db, token, workspace, remote }) => {
   const expected = token === undefined ? undefined : fingerprint(token);
 
   app.addHook("onRequest", async (request, reply) => {
@@ -82,17 +84,34 @@ export const runRoutes: FastifyPluginAsync<{
 
   app.post("/runs", async (request, reply) => {
     const key = idempotencyKeySchema.parse(request.headers["idempotency-key"]);
+    const input = createRunSchema.parse(request.body);
     const run = await createRun(
       db,
       localOwnerId,
       key,
-      createRunSchema.parse(request.body),
+      input,
       workspace &&
         (async () => {
+          let agent: AgentConfig = { version: 1, provider: "scripted" };
+          if (input.provider === "openai-compatible") {
+            if (!remote)
+              throw new RunError(
+                503,
+                "MODEL_CONFIG",
+                "Enable the OpenAI-compatible provider on the server.",
+              );
+            if (input.model && input.model !== remote.model)
+              throw new RunError(
+                400,
+                "VALIDATION",
+                "Model is not configured for this server.",
+              );
+            agent = remote;
+          }
           const artifact = await artifactStore(workspace.root).stage(
             await calculatorFixture(),
           );
-          return { ...artifact, imageDigest: workspace.imageDigest };
+          return { ...artifact, imageDigest: workspace.imageDigest, agent };
         }),
     );
     return reply.code(202).send(run);

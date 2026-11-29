@@ -17,6 +17,9 @@ importers:
       '@continuum/db':
         specifier: workspace:*
         version: link:packages/db
+      '@continuum/providers':
+        specifier: workspace:*
+        version: link:packages/providers
       '@continuum/runtime':
         specifier: workspace:*
         version: link:packages/runtime
@@ -53,6 +56,9 @@ importers:
       '@continuum/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@continuum/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       fastify:
         specifier: 5.12.8
         version: 5.12.8
@@ -96,6 +102,9 @@ importers:
       '@continuum/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@continuum/providers':
+        specifier: workspace:*
+        version: link:../../packages/providers
       '@continuum/runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
@@ -132,6 +141,15 @@ importers:
       drizzle-kit:
         specifier: 0.31.11
         version: 0.31.11
+
+  packages/providers:
+    dependencies:
+      '@continuum/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
 
   packages/runtime:
     dependencies:

@@ -1,6 +1,7 @@
 import { buildApp } from "./app.ts";
 import { getApiToken, loadApiConfig } from "./config.ts";
 import { getSandboxImage } from "@continuum/contracts";
+import { getRemoteSettings } from "@continuum/providers";
 
 const config = loadApiConfig(process.env);
 const imageDigest = getSandboxImage(process.env.SANDBOX_IMAGE);
@@ -9,6 +10,7 @@ const app = buildApp(
   { level: config.logLevel },
   getApiToken(process.env.API_AUTH_TOKEN),
   imageDigest ? { imageDigest, root: process.env.ARTIFACT_ROOT } : undefined,
+  getRemoteSettings(process.env)?.config,
 );
 
 async function shutdown() {

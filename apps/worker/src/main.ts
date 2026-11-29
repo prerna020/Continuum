@@ -1,5 +1,6 @@
 import { createDatabase, getDatabaseUrl } from "@continuum/db";
 import { getSandboxImage } from "@continuum/contracts";
+import { getRemoteSettings } from "@continuum/providers";
 import { randomUUID } from "node:crypto";
 import { runWorker } from "./worker.ts";
 import { workspaceExecutor } from "./workspace.ts";
@@ -44,7 +45,9 @@ try {
     pollMs: 200,
     signal: shutdown.signal,
     workspace: image
-      ? workspaceExecutor(db, databaseUrl, process.env.ARTIFACT_ROOT)
+      ? workspaceExecutor(db, databaseUrl, process.env.ARTIFACT_ROOT, {
+          remote: getRemoteSettings(process.env),
+        })
       : undefined,
   });
 } finally {
