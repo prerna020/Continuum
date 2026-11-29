@@ -1,11 +1,18 @@
-import { workspaceFixtureId } from "@continuum/contracts";
+import { maxModelOutputTokens, workspaceFixtureId } from "@continuum/contracts";
 import type {
   AttemptStatus,
+  AgentConfig,
+  ModelFailureCode,
   FixtureId,
   StepAction,
   StepResult,
 } from "@continuum/contracts";
-import { fixturePlan, reduceRun } from "@continuum/runtime";
+import {
+  advanceAgent,
+  fixturePlan,
+  readAgentState,
+  reduceRun,
+} from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { enqueueStep } from "./runs.ts";
 import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
@@ -24,6 +31,7 @@ export type Claim = {
   action: StepAction;
   fixtureId: FixtureId;
   checkpointId: string | null;
+  agent?: AgentConfig;
   task: string;
 };
 
@@ -35,7 +43,11 @@ type Job = {
   action: StepAction;
   logical_index: number;
 };
-type Attempt = { id: string; status: AttemptStatus };
+type Attempt = {
+  id: string;
+  status: AttemptStatus;
+  model_output_limit: number | null;
+};
 const maxAttempts = 3;
 const maxActiveLeases = 16;
 class LeaseExpiredDuringCommit extends Error {}
@@ -117,6 +129,7 @@ export function claimStep(
       action: job.action,
       fixtureId: run.config_json.fixtureId,
       checkpointId: run.current_checkpoint_id,
+      agent: run.config_json.agent,
       task: run.task,
     };
   });
@@ -141,7 +154,7 @@ async function lockClaim(tx: Transaction, claim: Claim) {
 
   const attempt = (
     await tx.execute<Attempt>(sql`
-    SELECT id, status FROM continuum.attempts WHERE id = ${claim.attemptId} AND job_id = ${job.id}
+    SELECT id, status, model_output_limit FROM continuum.attempts WHERE id = ${claim.attemptId} AND job_id = ${job.id}
       AND worker_id = ${claim.workerId} AND fence = ${claim.fence}
   `)
   ).rows[0];
@@ -200,6 +213,8 @@ export function commitStep(
 
     if (run.current_checkpoint_id !== claim.checkpointId)
       return "stale" as const;
+    let agentTransition: ReturnType<typeof advanceAgent> | undefined;
+    let toolIntent: { id: string; providerCallId: string } | undefined;
     if (run.config_json.fixtureId === workspaceFixtureId) {
       const prior =
         claim.checkpointId &&
@@ -216,13 +231,28 @@ export function commitStep(
           "Workspace completion does not match its claimed checkpoint",
         );
       }
+      if (run.config_json.agent) {
+        const state = readAgentState(prior.state.agent);
+        if (result.kind === "model" && attempt.model_output_limit === null)
+          throw new Error("Model dispatch was not reserved");
+        agentTransition = advanceAgent(
+          state,
+          claim.stepId,
+          claim.action,
+          result,
+        );
+        toolIntent = state.pending[0];
+      } else if (result.kind !== "apply_patch" && result.kind !== "run_tests") {
+        throw new Error("Unexpected legacy workspace result");
+      }
     } else if (artifact || !("count" in result)) {
       throw new Error("Pure completion has unexpected workspace data");
     }
-    const nextAction = fixturePlan(run.config_json.fixtureId)[
-      run.next_step_index + 1
-    ];
+    const nextAction = agentTransition
+      ? agentTransition.nextAction
+      : fixturePlan(run.config_json.fixtureId)[run.next_step_index + 1];
     const testsFailed =
+      !agentTransition &&
       "kind" in result &&
       result.kind === "run_tests" &&
       (result.exitCode !== 0 || result.timedOut);
@@ -249,14 +279,61 @@ export function commitStep(
       UPDATE continuum.attempts SET status = 'COMMITTED', ended_at = clock_timestamp() WHERE id = ${attempt.id}
     `);
     await updateRun(tx, run, next, { advance: true });
+    const eventResult =
+      agentTransition && "kind" in result && result.kind === "run_tests"
+        ? {
+            kind: result.kind,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+          }
+        : result;
     await appendEvent(
       tx,
       run.id,
       "step.committed",
-      { logicalIndex: run.next_step_index, result },
+      { logicalIndex: run.next_step_index, result: eventResult },
       claim.stepId,
       attempt.id,
     );
+    if (agentTransition && "kind" in result) {
+      if (result.kind === "model") {
+        await appendEvent(
+          tx,
+          run.id,
+          "model.completed",
+          { usage: result.usage },
+          claim.stepId,
+          attempt.id,
+        );
+        for (const call of agentTransition.state.pending) {
+          await appendEvent(
+            tx,
+            run.id,
+            "tool.intent_recorded",
+            {
+              logicalActionId: call.id,
+              providerCallId: call.providerCallId,
+              kind: call.action.kind,
+            },
+            claim.stepId,
+            attempt.id,
+          );
+        }
+      } else if (toolIntent) {
+        await appendEvent(
+          tx,
+          run.id,
+          "tool.completed",
+          {
+            logicalActionId: toolIntent.id,
+            providerCallId: toolIntent.providerCallId,
+            kind: result.kind,
+          },
+          claim.stepId,
+          attempt.id,
+        );
+      }
+    }
     if (artifact) {
       const seq = await appendEvent(
         tx,
@@ -276,6 +353,7 @@ export function commitStep(
         claim.checkpointId,
         seq,
         artifact,
+        agentTransition?.state,
       );
     }
 
@@ -299,10 +377,85 @@ export function commitStep(
   });
 }
 
+export function reserveModelCall(db: Database, claim: Claim) {
+  return transact(db, async (tx) => {
+    const locked = await lockClaim(tx, claim);
+    if (
+      !locked ||
+      !locked.run.config_json.agent ||
+      claim.action !== "model" ||
+      locked.run.status !== "RUNNING" ||
+      locked.run.current_fence !== claim.fence ||
+      locked.run.next_step_index !== claim.logicalIndex ||
+      locked.run.current_checkpoint_id !== claim.checkpointId ||
+      locked.attempt.status !== "RUNNING"
+    )
+      return "stale" as const;
+    // An uncertain reservation response is never retried with the same attempt.
+    if (locked.attempt.model_output_limit !== null) return "stale" as const;
+    await ensureUnexpired(tx, locked.expiresAt);
+    const used =
+      (
+        await tx.execute<{ count: number }>(sql`
+      SELECT count(*)::int AS count FROM continuum.attempts WHERE run_id = ${claim.runId}
+        AND model_output_limit IS NOT NULL
+    `)
+      ).rows[0]?.count ?? 0;
+    if (used >= (locked.run.budget_json.maxModelAttempts ?? 12))
+      return "budget" as const;
+    await tx.execute(sql`
+      UPDATE continuum.attempts SET model_output_limit = ${maxModelOutputTokens} WHERE id = ${claim.attemptId}
+    `);
+    await appendEvent(
+      tx,
+      claim.runId,
+      "model.requested",
+      {
+        provider: locked.run.config_json.agent.provider,
+        maxOutputTokens: maxModelOutputTokens,
+      },
+      claim.stepId,
+      claim.attemptId,
+    );
+    await ensureUnexpired(tx, locked.expiresAt);
+    return "reserved" as const;
+  }).catch((error: unknown) => {
+    if (error instanceof LeaseExpiredDuringCommit) return "stale" as const;
+    throw error;
+  });
+}
+
+export function retryModelStep(
+  db: Database,
+  claim: Claim,
+  code: ModelFailureCode,
+) {
+  return transact(db, async (tx) => {
+    const locked = await lockClaim(tx, claim);
+    if (
+      !locked ||
+      claim.action !== "model" ||
+      locked.run.status !== "RUNNING" ||
+      locked.run.current_fence !== claim.fence ||
+      locked.attempt.status !== "RUNNING"
+    )
+      return;
+    const expired = await tx.execute(sql`
+      UPDATE continuum.jobs SET lease_expires_at = clock_timestamp(), updated_at = clock_timestamp()
+      WHERE ${liveLease(claim)}
+    `);
+    if (expired.rowCount) {
+      await tx.execute(sql`
+        UPDATE continuum.attempts SET error_class = ${code} WHERE id = ${claim.attemptId}
+      `);
+    }
+  });
+}
+
 export function failStep(
   db: Database,
   claim: Claim,
-  code: "ARTIFACT_CORRUPT" | "SANDBOX_POLICY",
+  code: "ARTIFACT_CORRUPT" | "SANDBOX_POLICY" | ModelFailureCode,
 ) {
   return transact(db, async (tx) => {
     const locked = await lockClaim(tx, claim);
@@ -374,9 +527,10 @@ export function reapExpiredStep(db: Database, retryBaseMs = 1000) {
     if (!next) return false;
 
     const attempt = (
-      await tx.execute<Attempt>(sql`
-      UPDATE continuum.attempts SET status = 'EXPIRED', ended_at = clock_timestamp(), error_class = 'LEASE_LOST'
-      WHERE job_id = ${job.id} AND fence = ${job.fence} AND status = 'RUNNING' RETURNING id
+      await tx.execute<{ id: string; error_class: string }>(sql`
+      UPDATE continuum.attempts SET status = 'EXPIRED', ended_at = clock_timestamp(),
+        error_class = COALESCE(error_class, 'LEASE_LOST')
+      WHERE job_id = ${job.id} AND fence = ${job.fence} AND status = 'RUNNING' RETURNING id, error_class
     `)
     ).rows[0];
     if (!attempt) throw new Error("Expired lease has no running attempt");
@@ -397,7 +551,7 @@ export function reapExpiredStep(db: Database, retryBaseMs = 1000) {
       tx,
       run.id,
       "attempt.expired",
-      { fence: job.fence, code: "LEASE_LOST" },
+      { fence: job.fence, code: attempt.error_class },
       job.step_id,
       attempt.id,
     );

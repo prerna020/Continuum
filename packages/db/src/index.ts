@@ -38,7 +38,11 @@ export async function isDatabaseReady(
   db: ReturnType<typeof createDatabase>["db"],
 ) {
   const result = await db.execute<{ ready: boolean }>(sql`
-    SELECT to_regclass(${`${continuum.schemaName}.checkpoints`}) IS NOT NULL AS ready
+    SELECT EXISTS (
+      SELECT 1 FROM pg_attribute
+      WHERE attrelid = to_regclass(${`${continuum.schemaName}.attempts`})
+        AND attname = 'model_output_limit' AND NOT attisdropped
+    ) AS ready
   `);
 
   return result.rows[0]?.ready === true;

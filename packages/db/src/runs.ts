@@ -1,12 +1,13 @@
 import type {
   AttemptStatus,
+  AgentConfig,
   CreateRun,
   RunEvent,
   StepAction,
   StepResult,
 } from "@continuum/contracts";
 import { localProjectId, workspaceFixtureId } from "@continuum/contracts";
-import { fixturePlan, reduceRun } from "@continuum/runtime";
+import { fixturePlan, initialAgentState, reduceRun } from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
@@ -48,13 +49,21 @@ export async function createRun(
   ownerId: string,
   key: string,
   input: CreateRun,
-  prepareWorkspace?: () => Promise<WorkspaceArtifact>,
+  prepareWorkspace?: () => Promise<WorkspaceArtifact & { agent?: AgentConfig }>,
 ) {
-  const { projectId, task, fixtureId, provider, budget } = input;
+  const { projectId, task, fixtureId, provider, budget, model } = input;
+  const inputHash = [
+    projectId,
+    task,
+    fixtureId,
+    provider,
+    budget.maxSteps,
+    ...(model || budget.maxModelAttempts !== 12
+      ? [model ?? null, budget.maxModelAttempts]
+      : []),
+  ];
   const hash = createHash("sha256")
-    .update(
-      JSON.stringify([projectId, task, fixtureId, provider, budget.maxSteps]),
-    )
+    .update(JSON.stringify(inputHash))
     .digest("hex");
 
   async function replay(session: Database | Transaction) {
@@ -85,7 +94,7 @@ export async function createRun(
     }
   }
 
-  let workspace: WorkspaceArtifact | undefined;
+  let workspace: (WorkspaceArtifact & { agent?: AgentConfig }) | undefined;
   if (fixtureId === workspaceFixtureId) {
     const previous = await replay(db);
     if (previous) return previous;
@@ -98,6 +107,16 @@ export async function createRun(
         "Configure a pinned sandbox image for this fixture.",
       );
     workspace = await prepareWorkspace();
+  }
+  if (
+    provider === "openai-compatible" &&
+    workspace?.agent?.provider !== provider
+  ) {
+    throw new RunError(
+      503,
+      "MODEL_CONFIG",
+      "The requested provider is unavailable.",
+    );
   }
 
   return transact(db, async (tx) => {
@@ -131,7 +150,7 @@ export async function createRun(
     const run = (
       await tx.execute<{ id: string }>(sql`
       INSERT INTO continuum.runs (project_id, task, config_json, budget_json)
-      VALUES (${projectId}, ${task}, ${JSON.stringify({ fixtureId, provider, scriptVersion: 1 })}::jsonb, ${JSON.stringify(budget)}::jsonb)
+      VALUES (${projectId}, ${task}, ${JSON.stringify({ fixtureId, provider, scriptVersion: 1, agent: workspace?.agent })}::jsonb, ${JSON.stringify(budget)}::jsonb)
       RETURNING id
     `)
     ).rows[0];
@@ -150,9 +169,15 @@ export async function createRun(
         null,
         seq,
         workspace,
+        workspace.agent ? initialAgentState() : undefined,
       );
     }
-    await enqueueStep(tx, run.id, 0, fixturePlan(fixtureId)[0]);
+    await enqueueStep(
+      tx,
+      run.id,
+      0,
+      workspace?.agent ? "model" : fixturePlan(fixtureId)[0],
+    );
     await tx.execute(sql`
       INSERT INTO continuum.idempotency_requests (owner_id, route_scope, key, request_hash, resource_id)
       VALUES (${ownerId}, ${route}, ${key}, ${hash}, ${run.id})
@@ -239,9 +264,10 @@ export async function getRun(db: Database, ownerId: string, runId: string) {
         startedAt: Date;
         endedAt: Date | null;
         errorClass: string | null;
+        reservedOutputTokens: number | null;
       }>(sql`
         SELECT id AS "attemptId", fence, worker_id AS "workerId", status, started_at AS "startedAt",
-               ended_at AS "endedAt", error_class AS "errorClass"
+               ended_at AS "endedAt", error_class AS "errorClass", model_output_limit AS "reservedOutputTokens"
         FROM continuum.attempts WHERE run_id = ${runId} ORDER BY started_at, id
     `);
       return {

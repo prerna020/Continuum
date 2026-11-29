@@ -1,0 +1,66 @@
+import { createDatabase, getDatabaseUrl } from "@continuum/db";
+import { randomUUID } from "node:crypto";
+import { runWorker } from "../../apps/worker/src/worker.ts";
+import { workspaceExecutor } from "../../apps/worker/src/workspace.ts";
+
+const mode = process.env.CONTINUUM_AGENT_TEST_MODE;
+const databaseUrl = getDatabaseUrl(process.env.DATABASE_URL);
+const { db, pool } = createDatabase(databaseUrl);
+let heldPatch = false;
+const workspace = workspaceExecutor(
+  db,
+  databaseUrl,
+  process.env.ARTIFACT_ROOT,
+  {
+    executeSandbox(runner, attemptId, image, source, action, options) {
+      if (mode !== "sandbox" || action.kind !== "apply_patch" || heldPatch) {
+        return runner.execute(attemptId, image, source, action, options);
+      }
+      heldPatch = true;
+      let diagnostic = "";
+      let sent = false;
+      return runner.execute(attemptId, image, source, action, {
+        ...options,
+        holdPartialWrite: true,
+        onDiagnostic(text) {
+          diagnostic = (diagnostic + text).slice(-512);
+          if (!sent && diagnostic.includes("continuum-test-mid-write")) {
+            sent = true;
+            process.send?.({ attemptId, container: runner.nameFor(attemptId) });
+          }
+        },
+      });
+    },
+  },
+);
+try {
+  await runWorker(db, {
+    id: randomUUID(),
+    signal: new AbortController().signal,
+    leaseMs: 1800,
+    heartbeatMs: 150,
+    sweepMs: 100,
+    pollMs: 50,
+    workspace: {
+      ...workspace,
+      async execute(claim, signal) {
+        if (mode === "worker" && claim.action === "read_file") {
+          process.send?.({
+            attemptId: claim.attemptId,
+            checkpointId: claim.checkpointId,
+          });
+          await new Promise((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => reject(new Error("Test worker lost its lease")),
+              { once: true },
+            );
+          });
+        }
+        return workspace.execute(claim, signal);
+      },
+    },
+  });
+} finally {
+  await pool.end();
+}

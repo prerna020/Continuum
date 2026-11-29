@@ -1,0 +1,10 @@
+{
+  "name": "@continuum/providers",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@continuum/contracts": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

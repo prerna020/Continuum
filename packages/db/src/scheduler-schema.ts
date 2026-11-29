@@ -5,7 +5,7 @@ import {
   runStatuses,
   stepActions,
 } from "@continuum/contracts";
-import type { FixtureId, StepResult } from "@continuum/contracts";
+import type { AgentConfig, FixtureId, StepResult } from "@continuum/contracts";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import {
@@ -61,9 +61,16 @@ export const runs = continuum.table(
       (): AnyPgColumn => checkpoints.id,
     ),
     configJson: jsonb("config_json")
-      .$type<{ provider: "scripted"; fixtureId: FixtureId; scriptVersion: 1 }>()
+      .$type<{
+        provider: AgentConfig["provider"];
+        fixtureId: FixtureId;
+        scriptVersion: 1;
+        agent?: AgentConfig;
+      }>()
       .notNull(),
-    budgetJson: jsonb("budget_json").$type<{ maxSteps: number }>().notNull(),
+    budgetJson: jsonb("budget_json")
+      .$type<{ maxSteps: number; maxModelAttempts?: number }>()
+      .notNull(),
     createdAt: time("created_at").notNull().defaultNow(),
     updatedAt: time("updated_at").notNull().defaultNow(),
     finishedAt: time("finished_at"),
@@ -160,6 +167,7 @@ export const attempts = continuum.table(
     startedAt: time("started_at").notNull().defaultNow(),
     endedAt: time("ended_at"),
     errorClass: text("error_class"),
+    modelOutputLimit: integer("model_output_limit"),
   },
   (table) => [
     unique().on(table.jobId, table.fence),
@@ -173,6 +181,7 @@ export const attempts = continuum.table(
       "attempts_ended",
       sql`(${table.status} = 'RUNNING') = (${table.endedAt} IS NULL)`,
     ),
+    check("attempts_model_output_limit", sql`${table.modelOutputLimit} > 0`),
   ],
 );
 

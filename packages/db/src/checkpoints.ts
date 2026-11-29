@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import type { AgentState } from "@continuum/contracts";
 import type { Database, Transaction } from "./scheduler-tx.ts";
 
 export type WorkspaceArtifact = {
@@ -12,7 +13,12 @@ export type WorkspaceCheckpoint = WorkspaceArtifact & {
   parentCheckpointId: string | null;
   stepIndex: number;
   eventSeq: number;
-  state: { schemaVersion: 1; scriptVersion: 1; nextStepIndex: number };
+  state: {
+    schemaVersion: 1;
+    scriptVersion: 1;
+    nextStepIndex: number;
+    agent?: AgentState;
+  };
   createdAt: Date;
 };
 
@@ -27,6 +33,7 @@ export async function appendCheckpoint(
   parentId: string | null,
   eventSeq: number,
   artifact: WorkspaceArtifact,
+  agent?: AgentState,
 ) {
   await tx.execute(sql`
     INSERT INTO continuum.artifacts (digest, size_bytes)
@@ -37,7 +44,7 @@ export async function appendCheckpoint(
     INSERT INTO continuum.checkpoints
       (run_id, step_index, event_seq, parent_checkpoint_id, artifact_digest, state_json, image_digest)
     SELECT ${runId}::uuid, ${stepIndex}::int, ${eventSeq}::int, ${parentId}::uuid, a.digest,
-           ${JSON.stringify({ schemaVersion: 1, scriptVersion: 1, nextStepIndex: stepIndex + 1 })}::jsonb,
+           ${JSON.stringify({ schemaVersion: 1, scriptVersion: 1, nextStepIndex: stepIndex + 1, agent })}::jsonb,
            ${artifact.imageDigest}::text
     FROM continuum.artifacts a WHERE a.digest = ${artifact.digest} AND a.size_bytes = ${artifact.sizeBytes}
     RETURNING id

@@ -11,6 +11,7 @@ import type {
   SandboxAction,
   WorkspaceAction,
 } from "@continuum/contracts";
+export * from "./agent.ts";
 
 type RunState = { status: RunStatus; pauseRequested: boolean };
 type Action =

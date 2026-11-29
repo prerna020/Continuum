@@ -1,4 +1,9 @@
-import type { EventType, FixtureId, RunStatus } from "@continuum/contracts";
+import type {
+  AgentConfig,
+  EventType,
+  FixtureId,
+  RunStatus,
+} from "@continuum/contracts";
 import { isTerminal } from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { setTimeout as delay } from "node:timers/promises";
@@ -16,8 +21,13 @@ export type RunRow = {
   next_step_index: number;
   current_fence: number;
   current_checkpoint_id: string | null;
-  config_json: { fixtureId: FixtureId; scriptVersion: 1; provider: "scripted" };
-  budget_json: { maxSteps: number };
+  config_json: {
+    fixtureId: FixtureId;
+    scriptVersion: 1;
+    provider: AgentConfig["provider"];
+    agent?: AgentConfig;
+  };
+  budget_json: { maxSteps: number; maxModelAttempts?: number };
   created_at: Date;
   updated_at: Date;
   finished_at: Date | null;
