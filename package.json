@@ -1,0 +1,32 @@
+{
+  "name": "continuum",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.12.0 <25"
+  },
+  "packageManager": "pnpm@10.34.9",
+  "scripts": {
+    "dev:api": "node --env-file=.env --watch apps/api/src/server.ts",
+    "start:api": "node --env-file=.env apps/api/src/server.ts",
+    "dev:web": "pnpm --filter @continuum/web dev",
+    "build": "pnpm --filter @continuum/web build",
+    "start:web": "pnpm --filter @continuum/web start",
+    "db:generate": "pnpm --filter @continuum/db db:generate",
+    "db:migrate": "node --env-file=.env packages/db/src/migrate.ts",
+    "format:check": "prettier --check .",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit && pnpm --filter @continuum/web typecheck",
+    "test": "vitest run --project unit",
+    "test:integration": "node --env-file=.env node_modules/vitest/vitest.mjs run --project integration"
+  },
+  "devDependencies": {
+    "@continuum/contracts": "workspace:*",
+    "@types/node": "24.19.4",
+    "eslint": "10.16.0",
+    "prettier": "3.10.1",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

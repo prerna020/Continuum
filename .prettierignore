@@ -1,0 +1,5 @@
+project_specs.md
+pnpm-lock.yaml
+**/.next/
+**/next-env.d.ts
+packages/db/migrations/
