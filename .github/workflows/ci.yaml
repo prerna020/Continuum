@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  foundation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: '24.14.0'
+
+      - name: Install pinned tooling and dependencies
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+      - name: Start PostgreSQL
+        run: |
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          sed "s/replace-with-local-password/$password/g" .env.example > .env
+          docker compose --env-file .env -f infra/compose.yaml config --quiet
+          docker compose --env-file .env -f infra/compose.yaml up -d --wait
+
+      - run: pnpm db:migrate
+      - run: pnpm db:migrate
+      - run: pnpm test:integration
+
+      - name: Stop PostgreSQL
+        if: always() && hashFiles('.env') != ''
+        run: docker compose --env-file .env -f infra/compose.yaml down
