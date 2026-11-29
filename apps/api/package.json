@@ -1,0 +1,11 @@
+{
+  "name": "@continuum/api",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@continuum/contracts": "workspace:*",
+    "@continuum/db": "workspace:*",
+    "fastify": "5.12.8",
+    "zod": "4.6.7"
+  }
+}
