@@ -87,6 +87,7 @@ export const eventTypes = [
   "effect.intent_recorded",
   "effect.unknown",
   "effect.resolved",
+  "run.forked",
 ] as const;
 
 export type RunStatus = (typeof runStatuses)[number];
@@ -135,8 +136,16 @@ export type RunEvent = {
   stepId: string | null;
   attemptId: string | null;
   payload: Record<string, unknown>;
-  timestamp: Date;
+  timestamp: string;
 };
+
+export const runBudgetSchema = z
+  .strictObject({
+    maxSteps: z.number().int().min(1).max(30).default(30),
+    maxModelAttempts: z.number().int().min(1).max(12).default(12),
+    deadlineMs: z.number().int().min(1).max(600000).default(600000),
+  })
+  .default({ maxSteps: 30, maxModelAttempts: 12, deadlineMs: 600000 });
 
 export const createRunSchema = z
   .strictObject({
@@ -154,13 +163,7 @@ export const createRunSchema = z
       .regex(/^[A-Za-z0-9_./:-]{1,128}$/)
       .optional(),
     effectFault: effectFaultSchema.optional(),
-    budget: z
-      .strictObject({
-        maxSteps: z.number().int().min(1).max(30),
-        maxModelAttempts: z.number().int().min(1).max(12).default(12),
-        deadlineMs: z.number().int().min(1).max(600000).default(600000),
-      })
-      .default({ maxSteps: 30, maxModelAttempts: 12, deadlineMs: 600000 }),
+    budget: runBudgetSchema,
   })
   .refine((input) =>
     input.provider === "openai-compatible"

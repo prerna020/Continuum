@@ -11,7 +11,7 @@ const app = buildApp(
   config.databaseUrl,
   { level: config.logLevel },
   getApiToken(process.env.API_AUTH_TOKEN),
-  imageDigest ? { imageDigest, root: process.env.ARTIFACT_ROOT } : undefined,
+  { imageDigest, root: process.env.ARTIFACT_ROOT },
   getRemoteSettings(process.env)?.config,
   effects ? effectClient(effects) : undefined,
 );

@@ -22,6 +22,8 @@ export type RunRow = {
   next_step_index: number;
   current_fence: number;
   current_checkpoint_id: string | null;
+  parent_run_id: string | null;
+  fork_checkpoint_id: string | null;
   config_json: {
     fixtureId: FixtureId;
     scriptVersion: 1;
@@ -30,10 +32,10 @@ export type RunRow = {
     effectFault?: EffectFault;
   };
   budget_json: { maxSteps: number; maxModelAttempts?: number };
-  created_at: Date;
-  updated_at: Date;
-  finished_at: Date | null;
-  deadline_at: Date | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  deadline_at: string | null;
 };
 
 export function runState(run: RunRow) {

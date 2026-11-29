@@ -26,6 +26,22 @@ export { RunError } from "./errors.ts";
 
 const route = "POST /v1/runs";
 
+export async function lockRunCreations(tx: Transaction, ownerId: string) {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`continuum:create:${ownerId}`}, 0))`,
+  );
+}
+
+export async function enforceRunLimit(tx: Transaction, projectId: string) {
+  const count = (
+    await tx.execute<{ count: number }>(sql`
+    SELECT count(*)::int AS count FROM continuum.runs WHERE project_id = ${projectId} AND finished_at IS NULL
+  `)
+  ).rows[0];
+  if (count && count.count >= 1000)
+    throw new RunError(429, "QUOTA", "The active run limit was reached.");
+}
+
 export async function enqueueStep(
   tx: Transaction,
   runId: string,
@@ -124,9 +140,7 @@ export async function createRun(
 
   return transact(db, async (tx) => {
     // Serialize each owner's creations for both idempotency and the queued-run limit.
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`continuum:create:${ownerId}`}, 0))`,
-    );
+    await lockRunCreations(tx, ownerId);
     const previous = await replay(tx);
     if (previous) return previous;
     if (projectId !== localProjectId)
@@ -141,14 +155,7 @@ export async function createRun(
     if (!project.rowCount)
       throw new RunError(404, "NOT_FOUND", "Project not found.");
 
-    const count = (
-      await tx.execute<{ count: number }>(sql`
-      SELECT count(*)::int AS count FROM continuum.runs
-      WHERE project_id = ${projectId} AND finished_at IS NULL
-    `)
-    ).rows[0];
-    if (count && count.count >= 1000)
-      throw new RunError(429, "QUOTA", "The active run limit was reached.");
+    await enforceRunLimit(tx, projectId);
 
     const run = (
       await tx.execute<{ id: string }>(sql`
@@ -201,6 +208,8 @@ function serializeRun(run: RunRow) {
     updatedAt: run.updated_at,
     finishedAt: run.finished_at,
     deadlineAt: run.deadline_at,
+    parentRunId: run.parent_run_id,
+    forkCheckpointId: run.fork_checkpoint_id,
   };
 }
 
@@ -230,7 +239,7 @@ export async function listRuns(
   };
 }
 
-async function ownedRun(
+export async function ownedRun(
   db: Database | Transaction,
   ownerId: string,
   runId: string,
@@ -249,76 +258,89 @@ async function ownedRun(
 
 export async function getRun(db: Database, ownerId: string, runId: string) {
   return db.transaction(
-    async (tx) => {
-      const run = await ownedRun(tx, ownerId, runId);
-      const steps = await tx.execute<{
-        stepId: string;
-        logicalIndex: number;
-        action: StepAction;
-        result: StepResult;
-        committedAt: Date;
-      }>(sql`
+    async (tx) => runDetails(tx, await ownedRun(tx, ownerId, runId)),
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+export async function readCommittedSteps(
+  tx: Transaction,
+  runId: string,
+  boundary?: number,
+) {
+  const result = await tx.execute<{
+    stepId: string;
+    logicalIndex: number;
+    action: StepAction;
+    result: StepResult;
+    committedAt: string;
+  }>(sql`
         SELECT id AS "stepId", logical_index AS "logicalIndex", action, result_json AS result, committed_at AS "committedAt"
-        FROM continuum.steps WHERE run_id = ${runId} AND committed_at IS NOT NULL ORDER BY logical_index
+        FROM continuum.steps WHERE run_id = ${runId} AND committed_at IS NOT NULL
+          ${boundary === undefined ? sql.empty() : sql`AND logical_index <= ${boundary}`}
+        ORDER BY logical_index
       `);
-      const attempts = await tx.execute<{
-        attemptId: string;
-        fence: number;
-        workerId: string;
-        status: AttemptStatus;
-        startedAt: Date;
-        endedAt: Date | null;
-        errorClass: string | null;
-        reservedOutputTokens: number | null;
-        observedUsage: ModelTurn["usage"];
-      }>(sql`
+  return result.rows;
+}
+
+export async function runDetails(tx: Transaction, run: RunRow) {
+  const runId = run.id;
+  const steps = await readCommittedSteps(tx, runId);
+  const attempts = await tx.execute<{
+    attemptId: string;
+    fence: number;
+    workerId: string;
+    status: AttemptStatus;
+    startedAt: string;
+    endedAt: string | null;
+    errorClass: string | null;
+    reservedOutputTokens: number | null;
+    observedUsage: ModelTurn["usage"];
+  }>(sql`
         SELECT id AS "attemptId", fence, worker_id AS "workerId", status, started_at AS "startedAt",
                ended_at AS "endedAt", error_class AS "errorClass", model_output_limit AS "reservedOutputTokens",
                observed_usage AS "observedUsage"
         FROM continuum.attempts WHERE run_id = ${runId} ORDER BY started_at, id
     `);
-      const reservations = attempts.rows.filter(
-        (attempt) => attempt.reservedOutputTokens !== null,
-      );
-      const observed = reservations.flatMap((attempt) =>
-        attempt.observedUsage ? [attempt.observedUsage] : [],
-      );
-      return {
-        ...serializeRun(run),
-        task: run.task,
-        config: run.config_json,
-        budget: run.budget_json,
-        checkpointId: run.current_checkpoint_id,
-        steps: steps.rows,
-        attempts: attempts.rows,
-        effects: await runEffects(tx, runId),
-        modelUsage: {
-          reservedAttempts: reservations.length,
-          reservedOutputTokens: reservations.reduce(
-            (total, attempt) => total + (attempt.reservedOutputTokens ?? 0),
-            0,
-          ),
-          observed: observed.length
-            ? {
-                inputTokens: observed.reduce(
-                  (total, usage) => total + usage.inputTokens,
-                  0,
-                ),
-                outputTokens: observed.reduce(
-                  (total, usage) => total + usage.outputTokens,
-                  0,
-                ),
-              }
-            : null,
-          uncertainAttempts:
-            run.config_json.provider === "openai-compatible"
-              ? reservations.length - observed.length
-              : 0,
-        },
-      };
-    },
-    { isolationLevel: "repeatable read", accessMode: "read only" },
+  const reservations = attempts.rows.filter(
+    (attempt) => attempt.reservedOutputTokens !== null,
   );
+  const observed = reservations.flatMap((attempt) =>
+    attempt.observedUsage ? [attempt.observedUsage] : [],
+  );
+  return {
+    ...serializeRun(run),
+    task: run.task,
+    config: run.config_json,
+    budget: run.budget_json,
+    checkpointId: run.current_checkpoint_id,
+    steps,
+    attempts: attempts.rows,
+    effects: await runEffects(tx, runId),
+    modelUsage: {
+      reservedAttempts: reservations.length,
+      reservedOutputTokens: reservations.reduce(
+        (total, attempt) => total + (attempt.reservedOutputTokens ?? 0),
+        0,
+      ),
+      observed: observed.length
+        ? {
+            inputTokens: observed.reduce(
+              (total, usage) => total + usage.inputTokens,
+              0,
+            ),
+            outputTokens: observed.reduce(
+              (total, usage) => total + usage.outputTokens,
+              0,
+            ),
+          }
+        : null,
+      uncertainAttempts:
+        run.config_json.provider === "openai-compatible"
+          ? reservations.length - observed.length
+          : 0,
+    },
+  };
 }
 
 export async function listCheckpoints(
@@ -338,11 +360,23 @@ export async function listEvents(
   limit: number,
 ) {
   await ownedRun(db, ownerId, runId);
+  return readEvents(db, runId, after, limit);
+}
+
+export async function readEvents(
+  db: Database | Transaction,
+  runId: string,
+  after: number,
+  limit: number,
+  boundary?: number,
+) {
   const rows = (
     await db.execute<RunEvent>(sql`
     SELECT run_id AS "runId", seq, kind AS type, schema_version AS "schemaVersion",
            step_id AS "stepId", attempt_id AS "attemptId", payload_json AS payload, created_at AS timestamp
-    FROM continuum.events WHERE run_id = ${runId} AND seq > ${after} ORDER BY seq LIMIT ${limit}
+    FROM continuum.events WHERE run_id = ${runId} AND seq > ${after}
+      ${boundary === undefined ? sql.empty() : sql`AND seq <= ${boundary}`}
+    ORDER BY seq LIMIT ${limit}
   `)
   ).rows;
   return { items: rows, cursor: rows.at(-1)?.seq ?? after };

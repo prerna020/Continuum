@@ -1,5 +1,6 @@
 import { createDatabase, getDatabaseUrl } from "@continuum/db";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { runWorker } from "../../apps/worker/src/worker.ts";
 import { workspaceExecutor } from "../../apps/worker/src/workspace.ts";
 
@@ -44,6 +45,16 @@ try {
     workspace: {
       ...workspace,
       async execute(claim, signal) {
+        if (mode === "branch-parent" && claim.action === "apply_patch") {
+          const resume = once(process, "message", { signal });
+          process.send?.({
+            runId: claim.runId,
+            checkpointId: claim.checkpointId,
+          });
+          const [message] = await resume;
+          if (message !== "continue")
+            throw new Error("Expected branch test resume signal");
+        }
         if (mode === "worker" && claim.action === "read_file") {
           process.send?.({
             attemptId: claim.attemptId,

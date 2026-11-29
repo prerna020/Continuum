@@ -36,6 +36,13 @@
       "when": 1795958561473,
       "tag": "0004_effect_safety",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795962249219,
+      "tag": "0005_branch_lineage",
+      "breakpoints": true
     }
   ]
 }

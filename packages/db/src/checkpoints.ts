@@ -19,7 +19,7 @@ export type WorkspaceCheckpoint = WorkspaceArtifact & {
     nextStepIndex: number;
     agent?: AgentState;
   };
-  createdAt: Date;
+  createdAt: string;
 };
 
 const columns = sql`c.id AS "checkpointId", c.run_id AS "runId", c.parent_checkpoint_id AS "parentCheckpointId",

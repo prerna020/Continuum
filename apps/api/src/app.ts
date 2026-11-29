@@ -10,7 +10,7 @@ export function buildApp(
   databaseUrl: string,
   logger: FastifyServerOptions["logger"] = false,
   token?: string,
-  workspace?: { imageDigest: string; root?: string },
+  workspace?: { imageDigest?: string; root?: string },
   remote?: Extract<AgentConfig, { provider: "openai-compatible" }>,
   effects?: EffectClient,
 ) {

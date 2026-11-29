@@ -58,7 +58,15 @@ export type FinishResult = { kind: "finish"; summary: string };
 const toolObservationSchema = z.strictObject({
   role: z.literal("tool"),
   providerCallId: identifier,
-  result: sandboxResultSchema,
+  result: z.union([
+    sandboxResultSchema,
+    agentArguments.finish.extend({ kind: z.literal("finish") }),
+    z.strictObject({ kind: z.literal("fork_skipped") }),
+  ]),
+});
+const userObservationSchema = z.strictObject({
+  role: z.literal("user"),
+  content: text(2048).min(1),
 });
 const assistantObservationSchema = z.strictObject({
   role: z.literal("assistant"),
@@ -71,6 +79,7 @@ export const agentStateSchema = z.strictObject({
       z.discriminatedUnion("role", [
         assistantObservationSchema,
         toolObservationSchema,
+        userObservationSchema,
       ]),
     )
     .max(30),

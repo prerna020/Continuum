@@ -82,7 +82,14 @@ export function advanceAgent(
       ) {
         throw new AgentProtocolError("MODEL_INVALID_OUTPUT");
       }
-      next = { ...state, pending };
+      next = {
+        ...state,
+        pending,
+        messages: [
+          ...state.messages,
+          { role: "tool", providerCallId: call.providerCallId, result },
+        ],
+      };
     } else {
       let observation = result;
       let testsPassed = state.testsPassed;

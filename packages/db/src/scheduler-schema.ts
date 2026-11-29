@@ -13,7 +13,7 @@ import type {
   ModelTurn,
   StepResult,
 } from "@continuum/contracts";
-import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { AnyPgColumn, PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -67,6 +67,8 @@ export const runs = continuum.table(
     currentCheckpointId: uuid("current_checkpoint_id").references(
       (): AnyPgColumn => checkpoints.id,
     ),
+    parentRunId: uuid("parent_run_id"),
+    forkCheckpointId: uuid("fork_checkpoint_id"),
     configJson: jsonb("config_json")
       .$type<{
         provider: AgentConfig["provider"];
@@ -88,7 +90,26 @@ export const runs = continuum.table(
     finishedAt: time("finished_at"),
     deadlineAt: time("deadline_at"),
   },
-  (table) => [
+  (table): PgTableExtraConfigValue[] => [
+    unique().on(table.projectId, table.id),
+    foreignKey({
+      columns: [table.projectId, table.parentRunId],
+      foreignColumns: [table.projectId, table.id],
+    }),
+    foreignKey({
+      name: "runs_fork_checkpoint_owner_fk",
+      columns: [table.parentRunId, table.forkCheckpointId],
+      foreignColumns: [
+        checkpoints.runId as AnyPgColumn,
+        checkpoints.id as AnyPgColumn,
+      ],
+    }),
+    index("runs_parent").on(table.parentRunId),
+    check(
+      "runs_fork_pair",
+      sql`(${table.parentRunId} IS NULL) = (${table.forkCheckpointId} IS NULL)
+      AND ${table.parentRunId} IS DISTINCT FROM ${table.id}`,
+    ),
     index("runs_active_deadline")
       .on(table.deadlineAt)
       .where(
@@ -271,7 +292,7 @@ export const checkpoints = continuum.table(
     id: uuid().primaryKey().defaultRandom(),
     runId: uuid("run_id")
       .notNull()
-      .references(() => runs.id),
+      .references((): AnyPgColumn => runs.id),
     stepIndex: integer("step_index").notNull(),
     eventSeq: integer("event_seq").notNull(),
     parentCheckpointId: uuid("parent_checkpoint_id"),

@@ -40,8 +40,8 @@ export async function isDatabaseReady(
   const result = await db.execute<{ ready: boolean }>(sql`
     SELECT EXISTS (
       SELECT 1 FROM pg_attribute
-      WHERE attrelid = to_regclass(${`${continuum.schemaName}.attempts`})
-        AND attname = 'observed_usage' AND NOT attisdropped
+      WHERE attrelid = to_regclass(${`${continuum.schemaName}.runs`})
+        AND attname = 'fork_checkpoint_id' AND NOT attisdropped
     ) AS ready
   `);
 

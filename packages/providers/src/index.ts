@@ -95,9 +95,24 @@ function parseTurn(value: unknown) {
 export const scriptedProvider: ModelProvider = {
   async requestTurn({ messages, signal }) {
     signal.throwIfAborted();
-    const observations = messages.flatMap((message) =>
-      message.role === "tool" ? [message.result] : [],
+    const branchStart = messages.findLastIndex(
+      (message) => message.role === "user",
     );
+    const instruction = messages[branchStart];
+    const preferred =
+      instruction?.role === "user" &&
+      /negated subtraction/i.test(instruction.content)
+        ? "left - (-right)"
+        : "left + right";
+    const observations = messages
+      .slice(branchStart + 1)
+      .flatMap((message) =>
+        message.role === "tool" &&
+        message.result.kind !== "finish" &&
+        message.result.kind !== "fork_skipped"
+          ? [message.result]
+          : [],
+      );
     let actions: AgentAction[];
     let prefix: string;
     if (observations.length === 0) {
@@ -112,23 +127,25 @@ export const scriptedProvider: ModelProvider = {
         listing?.kind !== "list_files" ||
         !listing.paths.includes("calculator.mjs") ||
         source?.kind !== "read_file" ||
-        source.truncated ||
-        !Buffer.from(source.data, "base64")
-          .toString("utf8")
-          .includes("left - right")
+        source.truncated
       ) {
         throw new ModelProviderError("MODEL_INVALID_OUTPUT");
       }
+      const text = Buffer.from(source.data, "base64").toString("utf8");
+      const current = ["left - (-right)", "left + right", "left - right"].find(
+        (expression) => text.includes(expression),
+      );
+      if (!current) throw new ModelProviderError("MODEL_INVALID_OUTPUT");
       prefix = "repair";
-      actions = [
-        {
+      actions = [{ kind: "run_tests", profile: "calculator" }];
+      if (current !== preferred) {
+        actions.unshift({
           kind: "apply_patch",
           path: "calculator.mjs",
-          before: "left - right",
-          after: "left + right",
-        },
-        { kind: "run_tests", profile: "calculator" },
-      ];
+          before: current,
+          after: preferred,
+        });
+      }
     } else {
       const tests = observations.at(-1);
       if (
@@ -146,13 +163,23 @@ export const scriptedProvider: ModelProvider = {
         },
       ];
     }
+    const used = new Set(
+      messages.flatMap((message) =>
+        message.role === "assistant"
+          ? message.turn.calls.map((call) => call.providerCallId)
+          : [],
+      ),
+    );
     return parseTurn({
       kind: "model",
       text: null,
-      calls: actions.map((action, i) => ({
-        providerCallId: `script_${prefix}_${i}`,
-        action,
-      })),
+      calls: actions.map((action, i) => {
+        const id = `script_${prefix}_${i}`;
+        return {
+          providerCallId: used.has(id) ? `${id}_${messages.length}` : id,
+          action,
+        };
+      }),
       usage: null,
     });
   },
@@ -190,6 +217,7 @@ function wireMessages(input: ModelRequest) {
     { role: "system", content: systemPrompt },
     { role: "user", content: input.task },
     ...input.messages.map((message) => {
+      if (message.role === "user") return message;
       if (message.role === "assistant") {
         return {
           role: "assistant",

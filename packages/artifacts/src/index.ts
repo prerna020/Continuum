@@ -13,6 +13,7 @@ import {
 import type { Snapshot } from "./snapshot.ts";
 
 export * from "./snapshot.ts";
+export * from "./inspection.ts";
 export type Artifact = { digest: string; sizeBytes: number };
 
 export class ArtifactError extends Error {}

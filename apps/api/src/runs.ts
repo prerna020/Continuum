@@ -1,6 +1,7 @@
 import {
   createRunSchema,
   idempotencyKeySchema,
+  forkSchema,
   isEffectFixture,
   listEventsSchema,
   listRunsSchema,
@@ -8,10 +9,25 @@ import {
   runIdSchema,
   resolveEffectSchema,
 } from "@continuum/contracts";
-import { artifactStore, calculatorFixture } from "@continuum/artifacts";
+import {
+  ArtifactError,
+  artifactStore,
+  calculatorFixture,
+  checkPath,
+  diffSnapshots,
+  entryMetadata,
+  inspectFile,
+} from "@continuum/artifacts";
 import type { AgentConfig } from "@continuum/contracts";
 import type { createDatabase } from "@continuum/db";
 import { reconcileEffect } from "@continuum/db/effects";
+import {
+  compareInputs,
+  forkRun,
+  ownedCheckpoint,
+  replayRun,
+} from "@continuum/db/branches";
+import type { WorkspaceCheckpoint } from "@continuum/db/checkpoints";
 import type { EffectClient } from "@continuum/effects";
 import {
   controlRun,
@@ -30,17 +46,29 @@ function fingerprint(value: string) {
   return createHash("sha256").update(value).digest();
 }
 
+function checkpointSummary(checkpoint: WorkspaceCheckpoint) {
+  return {
+    checkpointId: checkpoint.checkpointId,
+    runId: checkpoint.runId,
+    stepIndex: checkpoint.stepIndex,
+    digest: checkpoint.digest,
+    imageDigest: checkpoint.imageDigest,
+  };
+}
+
 export const runRoutes: FastifyPluginAsync<{
   db: ReturnType<typeof createDatabase>["db"];
   token?: string;
-  workspace?: { imageDigest: string; root?: string };
+  workspace?: { imageDigest?: string; root?: string };
   remote?: Extract<AgentConfig, { provider: "openai-compatible" }>;
   effects?: EffectClient;
 }> = async (app, { db, token, workspace, remote, effects }) => {
   const expected = token === undefined ? undefined : fingerprint(token);
+  const store = artifactStore(workspace?.root);
 
   app.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
+    reply.header("X-Content-Type-Options", "nosniff");
     const supplied = /^Bearer ([!-~]+)$/i.exec(
       request.headers.authorization ?? "",
     )?.[1];
@@ -69,6 +97,13 @@ export const runRoutes: FastifyPluginAsync<{
         .code(error.status)
         .send({ code: error.code, message: error.message, requestId });
     }
+    if (error instanceof ArtifactError) {
+      return reply.code(409).send({
+        code: "ARTIFACT_CORRUPT",
+        message: "A referenced workspace artifact is missing or corrupt.",
+        requestId,
+      });
+    }
     if (error instanceof z.ZodError || status === 400) {
       return reply
         .code(400)
@@ -90,6 +125,7 @@ export const runRoutes: FastifyPluginAsync<{
   app.post("/runs", async (request, reply) => {
     const key = idempotencyKeySchema.parse(request.headers["idempotency-key"]);
     const input = createRunSchema.parse(request.body);
+    const imageDigest = workspace?.imageDigest;
     if (isEffectFixture(input.fixtureId) && !effects)
       throw new RunError(
         503,
@@ -101,29 +137,28 @@ export const runRoutes: FastifyPluginAsync<{
       localOwnerId,
       key,
       input,
-      workspace &&
-        (async () => {
-          let agent: AgentConfig = { version: 1, provider: "scripted" };
-          if (input.provider === "openai-compatible") {
-            if (!remote)
-              throw new RunError(
-                503,
-                "MODEL_CONFIG",
-                "Enable the OpenAI-compatible provider on the server.",
-              );
-            if (input.model && input.model !== remote.model)
-              throw new RunError(
-                400,
-                "VALIDATION",
-                "Model is not configured for this server.",
-              );
-            agent = remote;
+      imageDigest
+        ? async () => {
+            let agent: AgentConfig = { version: 1, provider: "scripted" };
+            if (input.provider === "openai-compatible") {
+              if (!remote)
+                throw new RunError(
+                  503,
+                  "MODEL_CONFIG",
+                  "Enable the OpenAI-compatible provider on the server.",
+                );
+              if (input.model && input.model !== remote.model)
+                throw new RunError(
+                  400,
+                  "VALIDATION",
+                  "Model is not configured for this server.",
+                );
+              agent = remote;
+            }
+            const artifact = await store.stage(await calculatorFixture());
+            return { ...artifact, imageDigest, agent };
           }
-          const artifact = await artifactStore(workspace.root).stage(
-            await calculatorFixture(),
-          );
-          return { ...artifact, imageDigest: workspace.imageDigest, agent };
-        }),
+        : undefined,
     );
     return reply.code(202).send(run);
   });
@@ -141,6 +176,86 @@ export const runRoutes: FastifyPluginAsync<{
   app.get("/runs/:id/checkpoints", (request) =>
     listCheckpoints(db, localOwnerId, runIdSchema.parse(request.params).id),
   );
+  app.post("/runs/:id/fork", async (request, reply) => {
+    const { id } = runIdSchema.parse(request.params);
+    const key = idempotencyKeySchema.parse(request.headers["idempotency-key"]);
+    const child = await forkRun(
+      db,
+      localOwnerId,
+      id,
+      key,
+      forkSchema.parse(request.body),
+      store.load,
+    );
+    return reply.code(202).send(child);
+  });
+  app.get("/runs/:id/replay", (request) => {
+    const { id } = runIdSchema.parse(request.params);
+    const query = listEventsSchema
+      .extend({ checkpointId: z.uuid().optional() })
+      .parse(request.query);
+    return replayRun(db, localOwnerId, id, query);
+  });
+  app.get("/checkpoints/:id/files", async (request) => {
+    const { id } = runIdSchema.parse(request.params);
+    const checkpoint = await ownedCheckpoint(db, localOwnerId, id);
+    const snapshot = await store.load(checkpoint);
+    return {
+      checkpoint: checkpointSummary(checkpoint),
+      items: snapshot.entries.map(entryMetadata),
+    };
+  });
+  app.get("/checkpoints/:id/file", async (request) => {
+    const { id } = runIdSchema.parse(request.params);
+    const { path } = z.strictObject({ path: z.string() }).parse(request.query);
+    try {
+      checkPath(path);
+    } catch {
+      throw new RunError(400, "VALIDATION", "Invalid workspace path.");
+    }
+    const checkpoint = await ownedCheckpoint(db, localOwnerId, id);
+    const snapshot = await store.load(checkpoint);
+    const entry = snapshot.entries.find((item) => item.path === path);
+    if (!entry) throw new RunError(404, "NOT_FOUND", "File not found.");
+    return inspectFile(entry);
+  });
+  app.get("/runs/:id/compare", async (request) => {
+    const { id } = runIdSchema.parse(request.params);
+    const { otherRunId } = z
+      .strictObject({ otherRunId: z.uuid() })
+      .parse(request.query);
+    const { base, left, right } = await compareInputs(
+      db,
+      localOwnerId,
+      id,
+      otherRunId,
+    );
+    const baseSnapshot = await store.load(base);
+    const leftSnapshot =
+      left.checkpoint.digest === base.digest
+        ? baseSnapshot
+        : await store.load(left.checkpoint);
+    const rightSnapshot =
+      right.checkpoint.digest === base.digest
+        ? baseSnapshot
+        : right.checkpoint.digest === left.checkpoint.digest
+          ? leftSnapshot
+          : await store.load(right.checkpoint);
+    return {
+      base: checkpointSummary(base),
+      left: {
+        ...left,
+        checkpoint: checkpointSummary(left.checkpoint),
+        changesFromBase: diffSnapshots(baseSnapshot, leftSnapshot),
+      },
+      right: {
+        ...right,
+        checkpoint: checkpointSummary(right.checkpoint),
+        changesFromBase: diffSnapshots(baseSnapshot, rightSnapshot),
+      },
+      changes: diffSnapshots(leftSnapshot, rightSnapshot),
+    };
+  });
   app.post("/runs/:id/effects/:effectId/resolve", (request) => {
     const { id, effectId } = z
       .strictObject({ id: z.uuid(), effectId: z.uuid() })
