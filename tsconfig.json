@@ -8,6 +8,7 @@
   "include": [
     "apps/*/src/**/*.ts",
     "infra/sandbox/*.ts",
+    "examples/coding-agent/*.ts",
     "packages/**/*.ts",
     "tests/**/*.ts",
     "vitest.config.ts"

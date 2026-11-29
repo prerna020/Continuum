@@ -1,6 +1,7 @@
 import { createDatabase, getDatabaseUrl } from "@continuum/db";
 import { getSandboxImage } from "@continuum/contracts";
 import { getRemoteSettings } from "@continuum/providers";
+import { effectClient, getEffectSettings } from "@continuum/effects";
 import { randomUUID } from "node:crypto";
 import { runWorker } from "./worker.ts";
 import { workspaceExecutor } from "./workspace.ts";
@@ -23,6 +24,7 @@ if (heartbeatMs > leaseMs / 2)
 
 const databaseUrl = getDatabaseUrl(process.env.DATABASE_URL);
 const image = getSandboxImage(process.env.SANDBOX_IMAGE);
+const effects = getEffectSettings(process.env);
 const { db, pool } = createDatabase(databaseUrl, 2000);
 const shutdown = new AbortController();
 const id = randomUUID();
@@ -44,6 +46,7 @@ try {
     sweepMs,
     pollMs: 200,
     signal: shutdown.signal,
+    effects: effects ? effectClient(effects) : undefined,
     workspace: image
       ? workspaceExecutor(db, databaseUrl, process.env.ARTIFACT_ROOT, {
           remote: getRemoteSettings(process.env),

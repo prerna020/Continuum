@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@continuum/effects": "workspace:*",
     "@continuum/providers": "workspace:*",
     "@continuum/artifacts": "workspace:*",
     "@continuum/contracts": "workspace:*",

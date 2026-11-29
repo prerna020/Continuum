@@ -1,0 +1,11 @@
+{
+  "name": "@continuum/mock-effects",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@continuum/contracts": "workspace:*",
+    "@continuum/db": "workspace:*",
+    "@continuum/effects": "workspace:*",
+    "fastify": "5.12.8"
+  }
+}

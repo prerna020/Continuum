@@ -4,13 +4,17 @@ import { isPureAction } from "@continuum/contracts";
 import type { ModelFailureCode, StepResult } from "@continuum/contracts";
 import type { WorkspaceArtifact } from "@continuum/db/checkpoints";
 import { SandboxPolicyError } from "@continuum/sandbox";
+import { EffectTransportError } from "@continuum/effects";
+import type { EffectClient } from "@continuum/effects";
 import {
   claimStep,
+  beginEffect,
   commitStep,
   failStep,
   heartbeat,
   reapExpiredStep,
-  retryModelStep,
+  reapDeadline,
+  releaseFailedAttempt,
 } from "@continuum/db/scheduler";
 import type { Claim } from "@continuum/db/scheduler";
 import { AgentProtocolError, executePureStep } from "@continuum/runtime";
@@ -27,6 +31,7 @@ type WorkerOptions = {
   pollMs: number;
   signal: AbortSignal;
   workspace?: ReturnType<typeof workspaceExecutor>;
+  effects?: EffectClient;
   execute?: (claim: Claim, signal: AbortSignal) => Promise<StepResult>;
 };
 
@@ -44,7 +49,15 @@ async function processClaim(
   options: WorkerOptions,
 ) {
   const finished = new AbortController();
-  const signal = AbortSignal.any([options.signal, finished.signal]);
+  const deadline =
+    claim.deadlineRemainingMs === null
+      ? undefined
+      : AbortSignal.timeout(claim.deadlineRemainingMs);
+  const signal = AbortSignal.any([
+    options.signal,
+    finished.signal,
+    ...(deadline ? [deadline] : []),
+  ]);
   let leaseLost = false;
 
   const pulses = (async () => {
@@ -70,9 +83,18 @@ async function processClaim(
   let outcome:
     | { result: StepResult; artifact?: WorkspaceArtifact }
     | { code: "ARTIFACT_CORRUPT" | "SANDBOX_POLICY" | ModelFailureCode }
-    | { retry: ModelFailureCode };
+    | { retry: ModelFailureCode | "EFFECT_UNAVAILABLE" };
   try {
-    if (!isPureAction(claim.action)) {
+    if (claim.action === "external_effect") {
+      if (!options.effects) throw new Error("Worker has no effect client");
+      const intent = await beginEffect(db, claim);
+      if (!intent) return;
+      signal.throwIfAborted();
+      const receipt =
+        intent.receipt ??
+        (await options.effects.dispatch(intent.request, signal));
+      outcome = { result: { kind: "external_effect", receipt } };
+    } else if (!isPureAction(claim.action)) {
       if (!options.workspace) throw new Error("Worker has no workspace runner");
       outcome = await options.workspace.execute(claim, signal);
     } else {
@@ -83,7 +105,9 @@ async function processClaim(
       };
     }
   } catch (error) {
-    if (error instanceof ModelProviderError)
+    if (error instanceof EffectTransportError)
+      outcome = { retry: "EFFECT_UNAVAILABLE" };
+    else if (error instanceof ModelProviderError)
       outcome = error.retryable ? { retry: error.code } : { code: error.code };
     else if (error instanceof AgentProtocolError)
       outcome = { code: error.code };
@@ -97,9 +121,9 @@ async function processClaim(
     await pulses;
   }
 
-  if (leaseLost || options.signal.aborted) return;
+  if (leaseLost || options.signal.aborted || deadline?.aborted) return;
   if ("retry" in outcome) {
-    await retryModelStep(db, claim, outcome.retry);
+    await releaseFailedAttempt(db, claim, outcome.retry);
     return;
   }
   if ("code" in outcome) {
@@ -122,6 +146,9 @@ export async function runWorker(db: Database, options: WorkerOptions) {
     try {
       if (performance.now() >= nextSweep) {
         for (let count = 0; count < 16 && !options.signal.aborted; count++) {
+          if (!(await reapDeadline(db))) break;
+        }
+        for (let count = 0; count < 16 && !options.signal.aborted; count++) {
           if (!(await reapExpiredStep(db))) break;
         }
         nextSweep = performance.now() + options.sweepMs;
@@ -140,6 +167,7 @@ export async function runWorker(db: Database, options: WorkerOptions) {
         options.id,
         options.leaseMs,
         Boolean(options.workspace),
+        Boolean(options.effects),
       );
       if (claim && !options.signal.aborted) {
         await processClaim(db, claim, options);

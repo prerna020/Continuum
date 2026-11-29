@@ -7,7 +7,11 @@ import type {
 } from "@continuum/contracts";
 import { getWorkspaceCheckpoint } from "@continuum/db/checkpoints";
 import type { createDatabase } from "@continuum/db";
-import { isLiveAttempt, reserveModelCall } from "@continuum/db/scheduler";
+import {
+  isLiveAttempt,
+  recordModelUsage,
+  reserveModelCall,
+} from "@continuum/db/scheduler";
 import type { Claim } from "@continuum/db/scheduler";
 import { ModelProviderError, selectProvider } from "@continuum/providers";
 import type { RemoteSettings } from "@continuum/providers";
@@ -82,11 +86,18 @@ export function workspaceExecutor(
           if (reservation !== "reserved")
             throw new SandboxLostError("Model lease was lost");
           signal.throwIfAborted();
-          result = await provider.requestTurn({
-            task: claim.task,
-            messages: state.messages,
-            signal,
-          });
+          try {
+            result = await provider.requestTurn({
+              task: claim.task,
+              messages: state.messages,
+              signal,
+            });
+          } catch (error) {
+            if (error instanceof ModelProviderError && error.usage)
+              await recordModelUsage(db, claim, error.usage);
+            throw error;
+          }
+          if (result.usage) await recordModelUsage(db, claim, result.usage);
         } else {
           const pending = state.pending[0]?.action;
           if (!pending || pending.kind !== claim.action)

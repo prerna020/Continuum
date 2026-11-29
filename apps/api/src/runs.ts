@@ -1,14 +1,18 @@
 import {
   createRunSchema,
   idempotencyKeySchema,
+  isEffectFixture,
   listEventsSchema,
   listRunsSchema,
   localOwnerId,
   runIdSchema,
+  resolveEffectSchema,
 } from "@continuum/contracts";
 import { artifactStore, calculatorFixture } from "@continuum/artifacts";
 import type { AgentConfig } from "@continuum/contracts";
 import type { createDatabase } from "@continuum/db";
+import { reconcileEffect } from "@continuum/db/effects";
+import type { EffectClient } from "@continuum/effects";
 import {
   controlRun,
   createRun,
@@ -31,7 +35,8 @@ export const runRoutes: FastifyPluginAsync<{
   token?: string;
   workspace?: { imageDigest: string; root?: string };
   remote?: Extract<AgentConfig, { provider: "openai-compatible" }>;
-}> = async (app, { db, token, workspace, remote }) => {
+  effects?: EffectClient;
+}> = async (app, { db, token, workspace, remote, effects }) => {
   const expected = token === undefined ? undefined : fingerprint(token);
 
   app.addHook("onRequest", async (request, reply) => {
@@ -85,6 +90,12 @@ export const runRoutes: FastifyPluginAsync<{
   app.post("/runs", async (request, reply) => {
     const key = idempotencyKeySchema.parse(request.headers["idempotency-key"]);
     const input = createRunSchema.parse(request.body);
+    if (isEffectFixture(input.fixtureId) && !effects)
+      throw new RunError(
+        503,
+        "EFFECT_UNAVAILABLE",
+        "Enable the local mock effect service.",
+      );
     const run = await createRun(
       db,
       localOwnerId,
@@ -130,6 +141,26 @@ export const runRoutes: FastifyPluginAsync<{
   app.get("/runs/:id/checkpoints", (request) =>
     listCheckpoints(db, localOwnerId, runIdSchema.parse(request.params).id),
   );
+  app.post("/runs/:id/effects/:effectId/resolve", (request) => {
+    const { id, effectId } = z
+      .strictObject({ id: z.uuid(), effectId: z.uuid() })
+      .parse(request.params);
+    const input = resolveEffectSchema.parse(request.body);
+    if (!effects)
+      throw new RunError(
+        503,
+        "EFFECT_UNAVAILABLE",
+        "Enable the local mock effect service.",
+      );
+    return reconcileEffect(
+      db,
+      localOwnerId,
+      id,
+      effectId,
+      input,
+      effects.reconcile,
+    );
+  });
 
   for (const action of ["pause", "resume", "cancel"] as const) {
     app.post(`/runs/:id/${action}`, (request) => {
