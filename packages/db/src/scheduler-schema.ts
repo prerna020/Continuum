@@ -3,9 +3,10 @@ import {
   eventTypes,
   jobStatuses,
   runStatuses,
-  scriptedActions,
+  stepActions,
 } from "@continuum/contracts";
-import type { StepResult } from "@continuum/contracts";
+import type { FixtureId, StepResult } from "@continuum/contracts";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -24,7 +25,7 @@ import {
 import { continuum } from "./schema.ts";
 
 const runStatus = continuum.enum("run_status", runStatuses);
-const stepAction = continuum.enum("scripted_action", scriptedActions);
+const stepAction = continuum.enum("scripted_action", stepActions);
 const jobStatus = continuum.enum("job_status", jobStatuses);
 const attemptStatus = continuum.enum("attempt_status", attemptStatuses);
 const eventType = continuum.enum("event_type", eventTypes);
@@ -56,8 +57,11 @@ export const runs = continuum.table(
     nextStepIndex: integer("next_step_index").notNull().default(0),
     currentFence: integer("current_fence").notNull().default(0),
     nextEventSeq: integer("next_event_seq").notNull().default(1),
+    currentCheckpointId: uuid("current_checkpoint_id").references(
+      (): AnyPgColumn => checkpoints.id,
+    ),
     configJson: jsonb("config_json")
-      .$type<{ provider: "scripted"; fixtureId: string; scriptVersion: 1 }>()
+      .$type<{ provider: "scripted"; fixtureId: FixtureId; scriptVersion: 1 }>()
       .notNull(),
     budgetJson: jsonb("budget_json").$type<{ maxSteps: number }>().notNull(),
     createdAt: time("created_at").notNull().defaultNow(),
@@ -214,5 +218,60 @@ export const idempotencyRequests = continuum.table(
   },
   (table) => [
     primaryKey({ columns: [table.ownerId, table.routeScope, table.key] }),
+  ],
+);
+
+export const artifacts = continuum.table(
+  "artifacts",
+  {
+    digest: text().primaryKey(),
+    sizeBytes: integer("size_bytes").notNull(),
+    verifiedAt: time("verified_at").notNull().defaultNow(),
+  },
+  (table) => [
+    check(
+      "artifacts_digest",
+      sql`${table.digest} ~ '^[a-f0-9]{64}$' AND ${table.sizeBytes} > 0`,
+    ),
+  ],
+);
+
+export const checkpoints = continuum.table(
+  "checkpoints",
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id),
+    stepIndex: integer("step_index").notNull(),
+    eventSeq: integer("event_seq").notNull(),
+    parentCheckpointId: uuid("parent_checkpoint_id"),
+    artifactDigest: text("artifact_digest")
+      .notNull()
+      .references(() => artifacts.digest),
+    stateJson: jsonb("state_json").notNull(),
+    imageDigest: text("image_digest").notNull(),
+    createdAt: time("created_at").notNull().defaultNow(),
+  },
+  (table) => [
+    unique().on(table.runId, table.stepIndex),
+    unique().on(table.runId, table.id),
+    foreignKey({
+      columns: [table.runId, table.eventSeq],
+      foreignColumns: [events.runId, events.seq],
+    }),
+    foreignKey({
+      columns: [table.runId, table.parentCheckpointId],
+      foreignColumns: [table.runId, table.id],
+    }),
+    index("checkpoints_artifact_digest").on(table.artifactDigest),
+    check(
+      "checkpoints_boundary",
+      sql`${table.stepIndex} >= -1 AND (${table.stepIndex} = -1) = (${table.parentCheckpointId} IS NULL)`,
+    ),
+    check(
+      "checkpoints_image_digest",
+      sql`${table.imageDigest} ~ '^sha256:[a-f0-9]{64}$'`,
+    ),
   ],
 );

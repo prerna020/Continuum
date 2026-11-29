@@ -13,6 +13,8 @@ try {
     sweepMs: 100,
     pollMs: 50,
     async execute(claim, signal) {
+      if (claim.action === "apply_patch" || claim.action === "run_tests")
+        throw new Error("Expected a pure step");
       if (claim.logicalIndex === 1) {
         // The claim transaction has committed. Hold execution until the test kills this process.
         process.send?.({

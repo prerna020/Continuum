@@ -8,6 +8,7 @@ export function buildApp(
   databaseUrl: string,
   logger: FastifyServerOptions["logger"] = false,
   token?: string,
+  workspace?: { imageDigest: string; root?: string },
 ) {
   const app = Fastify({ logger, bodyLimit: 32 * 1024 });
   const { db, pool } = createDatabase(databaseUrl, 2000);
@@ -33,6 +34,6 @@ export function buildApp(
       .send(readinessSchema.parse({ status: "unavailable" }));
   });
 
-  app.register(runRoutes, { prefix: "/v1", db, token });
+  app.register(runRoutes, { prefix: "/v1", db, token, workspace });
   return app;
 }

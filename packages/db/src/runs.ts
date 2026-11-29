@@ -2,15 +2,17 @@ import type {
   AttemptStatus,
   CreateRun,
   RunEvent,
-  ScriptedAction,
+  StepAction,
   StepResult,
 } from "@continuum/contracts";
-import { localProjectId, scriptedActions } from "@continuum/contracts";
-import { reduceRun } from "@continuum/runtime";
+import { localProjectId, workspaceFixtureId } from "@continuum/contracts";
+import { fixturePlan, reduceRun } from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
 import type { Database, RunRow, Transaction } from "./scheduler-tx.ts";
+import { appendCheckpoint, listWorkspaceCheckpoints } from "./checkpoints.ts";
+import type { WorkspaceArtifact } from "./checkpoints.ts";
 
 export class RunError extends Error {
   readonly status: number;
@@ -29,7 +31,7 @@ export async function enqueueStep(
   tx: Transaction,
   runId: string,
   index: number,
-  action: ScriptedAction,
+  action: StepAction,
 ) {
   await tx.execute(sql`
     WITH step AS (
@@ -41,11 +43,12 @@ export async function enqueueStep(
   `);
 }
 
-export function createRun(
+export async function createRun(
   db: Database,
   ownerId: string,
   key: string,
   input: CreateRun,
+  prepareWorkspace?: () => Promise<WorkspaceArtifact>,
 ) {
   const { projectId, task, fixtureId, provider, budget } = input;
   const hash = createHash("sha256")
@@ -54,15 +57,16 @@ export function createRun(
     )
     .digest("hex");
 
-  return transact(db, async (tx) => {
-    // Serialize each owner's creations for both idempotency and the queued-run limit.
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`continuum:create:${ownerId}`}, 0))`,
-    );
+  async function replay(session: Database | Transaction) {
     const previous = (
-      await tx.execute<{ resource_id: string; request_hash: string }>(sql`
-      SELECT resource_id, request_hash FROM continuum.idempotency_requests
-      WHERE owner_id = ${ownerId} AND route_scope = ${route} AND key = ${key}
+      await session.execute<{
+        resource_id: string;
+        request_hash: string;
+        checkpoint_id: string | null;
+      }>(sql`
+      SELECT i.resource_id, i.request_hash, c.id AS checkpoint_id FROM continuum.idempotency_requests i
+      LEFT JOIN continuum.checkpoints c ON c.run_id = i.resource_id AND c.step_index = -1
+      WHERE i.owner_id = ${ownerId} AND i.route_scope = ${route} AND i.key = ${key}
     `)
     ).rows[0];
     if (previous) {
@@ -76,10 +80,33 @@ export function createRun(
       return {
         runId: previous.resource_id,
         status: "QUEUED" as const,
-        checkpointId: null,
+        checkpointId: previous.checkpoint_id,
       };
     }
+  }
 
+  let workspace: WorkspaceArtifact | undefined;
+  if (fixtureId === workspaceFixtureId) {
+    const previous = await replay(db);
+    if (previous) return previous;
+    if (projectId !== localProjectId)
+      throw new RunError(404, "NOT_FOUND", "Project not found.");
+    if (!prepareWorkspace)
+      throw new RunError(
+        503,
+        "SANDBOX_UNAVAILABLE",
+        "Configure a pinned sandbox image for this fixture.",
+      );
+    workspace = await prepareWorkspace();
+  }
+
+  return transact(db, async (tx) => {
+    // Serialize each owner's creations for both idempotency and the queued-run limit.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`continuum:create:${ownerId}`}, 0))`,
+    );
+    const previous = await replay(tx);
+    if (previous) return previous;
     if (projectId !== localProjectId)
       throw new RunError(404, "NOT_FOUND", "Project not found.");
     await tx.execute(sql`
@@ -109,13 +136,28 @@ export function createRun(
     `)
     ).rows[0];
     if (!run) throw new Error("Run insertion returned no row");
-    await enqueueStep(tx, run.id, 0, scriptedActions[0]);
     await appendEvent(tx, run.id, "run.created", { fixtureId, provider });
+    let checkpointId: string | null = null;
+    if (workspace) {
+      const seq = await appendEvent(tx, run.id, "checkpoint.committed", {
+        stepIndex: -1,
+        digest: workspace.digest,
+      });
+      checkpointId = await appendCheckpoint(
+        tx,
+        run.id,
+        -1,
+        null,
+        seq,
+        workspace,
+      );
+    }
+    await enqueueStep(tx, run.id, 0, fixturePlan(fixtureId)[0]);
     await tx.execute(sql`
       INSERT INTO continuum.idempotency_requests (owner_id, route_scope, key, request_hash, resource_id)
       VALUES (${ownerId}, ${route}, ${key}, ${hash}, ${run.id})
     `);
-    return { runId: run.id, status: "QUEUED" as const, checkpointId: null };
+    return { runId: run.id, status: "QUEUED" as const, checkpointId };
   });
 }
 
@@ -182,7 +224,7 @@ export async function getRun(db: Database, ownerId: string, runId: string) {
       const steps = await tx.execute<{
         stepId: string;
         logicalIndex: number;
-        action: ScriptedAction;
+        action: StepAction;
         result: StepResult;
         committedAt: Date;
       }>(sql`
@@ -207,13 +249,22 @@ export async function getRun(db: Database, ownerId: string, runId: string) {
         task: run.task,
         config: run.config_json,
         budget: run.budget_json,
-        checkpointId: null,
+        checkpointId: run.current_checkpoint_id,
         steps: steps.rows,
         attempts: attempts.rows,
       };
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
+}
+
+export async function listCheckpoints(
+  db: Database,
+  ownerId: string,
+  runId: string,
+) {
+  await ownedRun(db, ownerId, runId);
+  return { items: await listWorkspaceCheckpoints(db, runId) };
 }
 
 export async function listEvents(

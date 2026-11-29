@@ -1,0 +1,1121 @@
+{
+  "id": "0b29762c-74c6-481c-9fd8-46b375f4d893",
+  "prevId": "415cec4b-f329-40dd-ac53-0b1e390c077b",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "continuum.artifacts": {
+      "name": "artifacts",
+      "schema": "continuum",
+      "columns": {
+        "digest": {
+          "name": "digest",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "size_bytes": {
+          "name": "size_bytes",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "verified_at": {
+          "name": "verified_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "artifacts_digest": {
+          "name": "artifacts_digest",
+          "value": "\"continuum\".\"artifacts\".\"digest\" ~ '^[a-f0-9]{64}$' AND \"continuum\".\"artifacts\".\"size_bytes\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "continuum.attempts": {
+      "name": "attempts",
+      "schema": "continuum",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "job_id": {
+          "name": "job_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fence": {
+          "name": "fence",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "worker_id": {
+          "name": "worker_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "attempt_status",
+          "typeSchema": "continuum",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'RUNNING'"
+        },
+        "started_at": {
+          "name": "started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "ended_at": {
+          "name": "ended_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "error_class": {
+          "name": "error_class",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "attempts_run_started": {
+          "name": "attempts_run_started",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "started_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "attempts_run_id_job_id_jobs_run_id_id_fk": {
+          "name": "attempts_run_id_job_id_jobs_run_id_id_fk",
+          "tableFrom": "attempts",
+          "tableTo": "jobs",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id",
+            "job_id"
+          ],
+          "columnsTo": [
+            "run_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "attempts_job_id_fence_unique": {
+          "name": "attempts_job_id_fence_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "job_id",
+            "fence"
+          ]
+        },
+        "attempts_run_id_id_unique": {
+          "name": "attempts_run_id_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "run_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "attempts_ended": {
+          "name": "attempts_ended",
+          "value": "(\"continuum\".\"attempts\".\"status\" = 'RUNNING') = (\"continuum\".\"attempts\".\"ended_at\" IS NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "continuum.checkpoints": {
+      "name": "checkpoints",
+      "schema": "continuum",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "step_index": {
+          "name": "step_index",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "event_seq": {
+          "name": "event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "parent_checkpoint_id": {
+          "name": "parent_checkpoint_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "artifact_digest": {
+          "name": "artifact_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state_json": {
+          "name": "state_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "image_digest": {
+          "name": "image_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "checkpoints_artifact_digest": {
+          "name": "checkpoints_artifact_digest",
+          "columns": [
+            {
+              "expression": "artifact_digest",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "checkpoints_run_id_runs_id_fk": {
+          "name": "checkpoints_run_id_runs_id_fk",
+          "tableFrom": "checkpoints",
+          "tableTo": "runs",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "checkpoints_artifact_digest_artifacts_digest_fk": {
+          "name": "checkpoints_artifact_digest_artifacts_digest_fk",
+          "tableFrom": "checkpoints",
+          "tableTo": "artifacts",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "artifact_digest"
+          ],
+          "columnsTo": [
+            "digest"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "checkpoints_run_id_event_seq_events_run_id_seq_fk": {
+          "name": "checkpoints_run_id_event_seq_events_run_id_seq_fk",
+          "tableFrom": "checkpoints",
+          "tableTo": "events",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id",
+            "event_seq"
+          ],
+          "columnsTo": [
+            "run_id",
+            "seq"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "checkpoints_run_id_parent_checkpoint_id_checkpoints_run_id_id_fk": {
+          "name": "checkpoints_run_id_parent_checkpoint_id_checkpoints_run_id_id_fk",
+          "tableFrom": "checkpoints",
+          "tableTo": "checkpoints",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id",
+            "parent_checkpoint_id"
+          ],
+          "columnsTo": [
+            "run_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "checkpoints_run_id_step_index_unique": {
+          "name": "checkpoints_run_id_step_index_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "run_id",
+            "step_index"
+          ]
+        },
+        "checkpoints_run_id_id_unique": {
+          "name": "checkpoints_run_id_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "run_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "checkpoints_boundary": {
+          "name": "checkpoints_boundary",
+          "value": "\"continuum\".\"checkpoints\".\"step_index\" >= -1 AND (\"continuum\".\"checkpoints\".\"step_index\" = -1) = (\"continuum\".\"checkpoints\".\"parent_checkpoint_id\" IS NULL)"
+        },
+        "checkpoints_image_digest": {
+          "name": "checkpoints_image_digest",
+          "value": "\"continuum\".\"checkpoints\".\"image_digest\" ~ '^sha256:[a-f0-9]{64}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "continuum.events": {
+      "name": "events",
+      "schema": "continuum",
+      "columns": {
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seq": {
+          "name": "seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "event_type",
+          "typeSchema": "continuum",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "schema_version": {
+          "name": "schema_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "step_id": {
+          "name": "step_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempt_id": {
+          "name": "attempt_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "payload_json": {
+          "name": "payload_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "events_run_id_runs_id_fk": {
+          "name": "events_run_id_runs_id_fk",
+          "tableFrom": "events",
+          "tableTo": "runs",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "events_run_id_step_id_steps_run_id_id_fk": {
+          "name": "events_run_id_step_id_steps_run_id_id_fk",
+          "tableFrom": "events",
+          "tableTo": "steps",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id",
+            "step_id"
+          ],
+          "columnsTo": [
+            "run_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "events_run_id_attempt_id_attempts_run_id_id_fk": {
+          "name": "events_run_id_attempt_id_attempts_run_id_id_fk",
+          "tableFrom": "events",
+          "tableTo": "attempts",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id",
+            "attempt_id"
+          ],
+          "columnsTo": [
+            "run_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "events_run_id_seq_pk": {
+          "name": "events_run_id_seq_pk",
+          "columns": [
+            "run_id",
+            "seq"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "events_positive_sequence": {
+          "name": "events_positive_sequence",
+          "value": "\"continuum\".\"events\".\"seq\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "continuum.idempotency_requests": {
+      "name": "idempotency_requests",
+      "schema": "continuum",
+      "columns": {
+        "owner_id": {
+          "name": "owner_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "route_scope": {
+          "name": "route_scope",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "key": {
+          "name": "key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_hash": {
+          "name": "request_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "resource_id": {
+          "name": "resource_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "idempotency_requests_resource_id_runs_id_fk": {
+          "name": "idempotency_requests_resource_id_runs_id_fk",
+          "tableFrom": "idempotency_requests",
+          "tableTo": "runs",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "resource_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "idempotency_requests_owner_id_route_scope_key_pk": {
+          "name": "idempotency_requests_owner_id_route_scope_key_pk",
+          "columns": [
+            "owner_id",
+            "route_scope",
+            "key"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "continuum.jobs": {
+      "name": "jobs",
+      "schema": "continuum",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "step_id": {
+          "name": "step_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "job_status",
+          "typeSchema": "continuum",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'PENDING'"
+        },
+        "available_at": {
+          "name": "available_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "attempt_count": {
+          "name": "attempt_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "lease_owner": {
+          "name": "lease_owner",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lease_expires_at": {
+          "name": "lease_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "fence": {
+          "name": "fence",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "jobs_one_active_per_run": {
+          "name": "jobs_one_active_per_run",
+          "columns": [
+            {
+              "expression": "run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"continuum\".\"jobs\".\"status\" IN ('PENDING', 'LEASED')",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "jobs_pending_available": {
+          "name": "jobs_pending_available",
+          "columns": [
+            {
+              "expression": "available_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"continuum\".\"jobs\".\"status\" = 'PENDING'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "jobs_leased_expiry": {
+          "name": "jobs_leased_expiry",
+          "columns": [
+            {
+              "expression": "lease_expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"continuum\".\"jobs\".\"status\" = 'LEASED'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "jobs_run_id_step_id_steps_run_id_id_fk": {
+          "name": "jobs_run_id_step_id_steps_run_id_id_fk",
+          "tableFrom": "jobs",
+          "tableTo": "steps",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id",
+            "step_id"
+          ],
+          "columnsTo": [
+            "run_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "jobs_step_id_unique": {
+          "name": "jobs_step_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "step_id"
+          ]
+        },
+        "jobs_run_id_id_unique": {
+          "name": "jobs_run_id_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "run_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "jobs_lease_shape": {
+          "name": "jobs_lease_shape",
+          "value": "(\"continuum\".\"jobs\".\"status\" = 'LEASED') = (\"continuum\".\"jobs\".\"lease_owner\" IS NOT NULL) AND (\"continuum\".\"jobs\".\"lease_owner\" IS NULL) = (\"continuum\".\"jobs\".\"lease_expires_at\" IS NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "continuum.projects": {
+      "name": "projects",
+      "schema": "continuum",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "owner_id": {
+          "name": "owner_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "projects_owner_id_id_unique": {
+          "name": "projects_owner_id_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "owner_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "continuum.runs": {
+      "name": "runs",
+      "schema": "continuum",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "task": {
+          "name": "task",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "run_status",
+          "typeSchema": "continuum",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'QUEUED'"
+        },
+        "pause_requested": {
+          "name": "pause_requested",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "next_step_index": {
+          "name": "next_step_index",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "current_fence": {
+          "name": "current_fence",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "next_event_seq": {
+          "name": "next_event_seq",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "current_checkpoint_id": {
+          "name": "current_checkpoint_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "config_json": {
+          "name": "config_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "budget_json": {
+          "name": "budget_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "finished_at": {
+          "name": "finished_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "runs_project_created": {
+          "name": "runs_project_created",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "runs_project_id_projects_id_fk": {
+          "name": "runs_project_id_projects_id_fk",
+          "tableFrom": "runs",
+          "tableTo": "projects",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "runs_current_checkpoint_id_checkpoints_id_fk": {
+          "name": "runs_current_checkpoint_id_checkpoints_id_fk",
+          "tableFrom": "runs",
+          "tableTo": "checkpoints",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "current_checkpoint_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "runs_cursor_nonnegative": {
+          "name": "runs_cursor_nonnegative",
+          "value": "\"continuum\".\"runs\".\"next_step_index\" >= 0 AND \"continuum\".\"runs\".\"current_fence\" >= 0 AND \"continuum\".\"runs\".\"next_event_seq\" > 0"
+        },
+        "runs_pause_running": {
+          "name": "runs_pause_running",
+          "value": "NOT \"continuum\".\"runs\".\"pause_requested\" OR \"continuum\".\"runs\".\"status\" = 'RUNNING'"
+        },
+        "runs_finished_terminal": {
+          "name": "runs_finished_terminal",
+          "value": "(\"continuum\".\"runs\".\"finished_at\" IS NOT NULL) = (\"continuum\".\"runs\".\"status\" IN ('SUCCEEDED', 'FAILED', 'CANCELED'))"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "continuum.steps": {
+      "name": "steps",
+      "schema": "continuum",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "run_id": {
+          "name": "run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "logical_index": {
+          "name": "logical_index",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "action": {
+          "name": "action",
+          "type": "scripted_action",
+          "typeSchema": "continuum",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "result_json": {
+          "name": "result_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "committed_at": {
+          "name": "committed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "steps_run_id_runs_id_fk": {
+          "name": "steps_run_id_runs_id_fk",
+          "tableFrom": "steps",
+          "tableTo": "runs",
+          "schemaTo": "continuum",
+          "columnsFrom": [
+            "run_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "steps_run_id_logical_index_unique": {
+          "name": "steps_run_id_logical_index_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "run_id",
+            "logical_index"
+          ]
+        },
+        "steps_run_id_id_unique": {
+          "name": "steps_run_id_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "run_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "steps_index_nonnegative": {
+          "name": "steps_index_nonnegative",
+          "value": "\"continuum\".\"steps\".\"logical_index\" >= 0"
+        },
+        "steps_result_atomic": {
+          "name": "steps_result_atomic",
+          "value": "(\"continuum\".\"steps\".\"result_json\" IS NOT NULL) = (\"continuum\".\"steps\".\"committed_at\" IS NOT NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {
+    "continuum.attempt_status": {
+      "name": "attempt_status",
+      "schema": "continuum",
+      "values": [
+        "RUNNING",
+        "COMMITTED",
+        "EXPIRED",
+        "CANCELED",
+        "FAILED"
+      ]
+    },
+    "continuum.event_type": {
+      "name": "event_type",
+      "schema": "continuum",
+      "values": [
+        "run.created",
+        "run.started",
+        "attempt.claimed",
+        "step.committed",
+        "attempt.expired",
+        "recovery.scheduled",
+        "run.pause_requested",
+        "run.paused",
+        "run.resumed",
+        "run.canceled",
+        "run.succeeded",
+        "run.failed",
+        "attempt.failed",
+        "checkpoint.committed"
+      ]
+    },
+    "continuum.job_status": {
+      "name": "job_status",
+      "schema": "continuum",
+      "values": [
+        "PENDING",
+        "LEASED",
+        "COMPLETED",
+        "FAILED",
+        "CANCELED"
+      ]
+    },
+    "continuum.run_status": {
+      "name": "run_status",
+      "schema": "continuum",
+      "values": [
+        "QUEUED",
+        "RUNNING",
+        "RECOVERING",
+        "PAUSED",
+        "SUCCEEDED",
+        "FAILED",
+        "CANCELED"
+      ]
+    },
+    "continuum.scripted_action": {
+      "name": "scripted_action",
+      "schema": "continuum",
+      "values": [
+        "word_count",
+        "character_count",
+        "line_count",
+        "apply_patch",
+        "run_tests"
+      ]
+    }
+  },
+  "schemas": {
+    "continuum": "continuum"
+  },
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {},
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}

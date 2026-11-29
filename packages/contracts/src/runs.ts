@@ -3,6 +3,15 @@ import { z } from "zod";
 export const localOwnerId = "d241b20b-e97c-4e69-8292-7003178b5306";
 export const localProjectId = "855513ba-7d7d-4255-a766-e65112d3e59c";
 export const scriptedFixtureId = "text-analysis";
+export const workspaceFixtureId = "broken-calculator";
+export const fixtureIds = [scriptedFixtureId, workspaceFixtureId] as const;
+
+export function getSandboxImage(value?: string) {
+  if (!value) return undefined;
+  if (!/^sha256:[a-f0-9]{64}$/.test(value))
+    throw new Error("SANDBOX_IMAGE must be a pinned Docker image ID.");
+  return value;
+}
 
 export const runStatuses = [
   "QUEUED",
@@ -19,6 +28,10 @@ export const scriptedActions = [
   "character_count",
   "line_count",
 ] as const;
+export const workspaceActions = ["apply_patch", "run_tests"] as const;
+export const stepActions = [...scriptedActions, ...workspaceActions] as const;
+export type FixtureId = (typeof fixtureIds)[number];
+export type WorkspaceAction = (typeof workspaceActions)[number];
 export const jobStatuses = [
   "PENDING",
   "LEASED",
@@ -31,6 +44,7 @@ export const attemptStatuses = [
   "COMMITTED",
   "EXPIRED",
   "CANCELED",
+  "FAILED",
 ] as const;
 export const eventTypes = [
   "run.created",
@@ -45,13 +59,44 @@ export const eventTypes = [
   "run.canceled",
   "run.succeeded",
   "run.failed",
+  "attempt.failed",
+  "checkpoint.committed",
 ] as const;
 
 export type RunStatus = (typeof runStatuses)[number];
 export type AttemptStatus = (typeof attemptStatuses)[number];
 export type ScriptedAction = (typeof scriptedActions)[number];
+export type StepAction = (typeof stepActions)[number];
 export type EventType = (typeof eventTypes)[number];
-export type StepResult = { count: number };
+export type StepResult = { count: number } | SandboxResult;
+export type SandboxAction =
+  | { kind: "list_files"; path?: string }
+  | { kind: "read_file"; path: string; offset: number; limit: number }
+  | { kind: "apply_patch"; path: string; before: string; after: string }
+  | { kind: "run_tests"; profile: "calculator" };
+
+export const sandboxResultSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("list_files"),
+    paths: z.array(z.string().max(256)).max(1024),
+  }),
+  z.strictObject({
+    kind: z.literal("read_file"),
+    data: z.string().max(87384),
+    truncated: z.boolean(),
+  }),
+  z.strictObject({ kind: z.literal("apply_patch"), path: z.string().max(256) }),
+  z.strictObject({
+    kind: z.literal("run_tests"),
+    exitCode: z.number().int().min(0).max(255).nullable(),
+    timedOut: z.boolean(),
+    stdout: z.string().max(1048576),
+    stderr: z.string().max(1048576),
+    stdoutTruncated: z.boolean(),
+    stderrTruncated: z.boolean(),
+  }),
+]);
+export type SandboxResult = z.infer<typeof sandboxResultSchema>;
 export type RunEvent = {
   runId: string;
   seq: number;
@@ -65,7 +110,7 @@ export type RunEvent = {
 
 export const createRunSchema = z.strictObject({
   projectId: z.uuid().transform((value) => value.toLowerCase()),
-  fixtureId: z.literal(scriptedFixtureId),
+  fixtureId: z.enum(fixtureIds),
   task: z
     .string()
     .trim()

@@ -1,14 +1,26 @@
-import { terminalStatuses } from "@continuum/contracts";
+import {
+  scriptedActions,
+  terminalStatuses,
+  workspaceActions,
+  workspaceFixtureId,
+} from "@continuum/contracts";
 import type {
   RunStatus,
   ScriptedAction,
-  StepResult,
+  FixtureId,
+  SandboxAction,
+  WorkspaceAction,
 } from "@continuum/contracts";
 
 type RunState = { status: RunStatus; pauseRequested: boolean };
 type Action =
-  | { type: "claim" | "pause" | "resume" | "cancel" }
-  | { type: "commit"; final: boolean; budgetExhausted: boolean }
+  | { type: "claim" | "pause" | "resume" | "cancel" | "fail" }
+  | {
+      type: "commit";
+      final: boolean;
+      budgetExhausted: boolean;
+      failed?: boolean;
+    }
   | { type: "expire"; exhausted: boolean };
 
 export function isTerminal(status: RunStatus) {
@@ -34,6 +46,7 @@ export function reduceRun(
       break;
     case "commit":
       if (status === "RUNNING") {
+        if (action.failed) return { status: "FAILED", pauseRequested: false };
         if (action.final) return { status: "SUCCEEDED", pauseRequested: false };
         if (action.budgetExhausted)
           return { status: "FAILED", pauseRequested: false };
@@ -42,6 +55,10 @@ export function reduceRun(
           pauseRequested: false,
         };
       }
+      break;
+    case "fail":
+      if (status === "RUNNING")
+        return { status: "FAILED", pauseRequested: false };
       break;
     case "expire":
       if (status === "RUNNING") {
@@ -70,7 +87,7 @@ export function reduceRun(
 export function executePureStep(
   action: ScriptedAction,
   task: string,
-): StepResult {
+): { count: number } {
   switch (action) {
     case "word_count":
       return { count: task.split(/\s+/u).length };
@@ -78,5 +95,23 @@ export function executePureStep(
       return { count: Array.from(task).length };
     case "line_count":
       return { count: task.split(/\r\n|\n|\r/u).length };
+  }
+}
+
+export function fixturePlan(fixtureId: FixtureId) {
+  return fixtureId === workspaceFixtureId ? workspaceActions : scriptedActions;
+}
+
+export function fixtureAction(action: WorkspaceAction): SandboxAction {
+  switch (action) {
+    case "apply_patch":
+      return {
+        kind: "apply_patch",
+        path: "calculator.mjs",
+        before: "left - right",
+        after: "left + right",
+      };
+    case "run_tests":
+      return { kind: "run_tests", profile: "calculator" };
   }
 }

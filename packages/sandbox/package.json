@@ -1,0 +1,10 @@
+{
+  "name": "@continuum/sandbox",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@continuum/artifacts": "workspace:*",
+    "@continuum/contracts": "workspace:*"
+  }
+}

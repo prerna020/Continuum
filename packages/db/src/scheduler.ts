@@ -1,14 +1,17 @@
-import { scriptedActions } from "@continuum/contracts";
+import { workspaceFixtureId } from "@continuum/contracts";
 import type {
   AttemptStatus,
-  ScriptedAction,
+  FixtureId,
+  StepAction,
   StepResult,
 } from "@continuum/contracts";
-import { reduceRun } from "@continuum/runtime";
+import { fixturePlan, reduceRun } from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { enqueueStep } from "./runs.ts";
 import { appendEvent, runState, transact, updateRun } from "./scheduler-tx.ts";
 import type { Database, RunRow, Transaction } from "./scheduler-tx.ts";
+import { appendCheckpoint, getWorkspaceCheckpoint } from "./checkpoints.ts";
+import type { WorkspaceArtifact } from "./checkpoints.ts";
 
 export type Claim = {
   runId: string;
@@ -18,7 +21,9 @@ export type Claim = {
   workerId: string;
   fence: number;
   logicalIndex: number;
-  action: ScriptedAction;
+  action: StepAction;
+  fixtureId: FixtureId;
+  checkpointId: string | null;
   task: string;
 };
 
@@ -27,7 +32,7 @@ type Job = {
   step_id: string;
   fence: number;
   attempt_count: number;
-  action: ScriptedAction;
+  action: StepAction;
   logical_index: number;
 };
 type Attempt = { id: string; status: AttemptStatus };
@@ -39,6 +44,7 @@ export function claimStep(
   db: Database,
   workerId: string,
   leaseMs: number,
+  supportsWorkspace = true,
 ): Promise<Claim | undefined> {
   return transact(db, async (tx) => {
     // Only claims take this lock. It makes the global lease cap atomic across workers.
@@ -54,6 +60,7 @@ export function claimStep(
       await tx.execute<RunRow>(sql`
       SELECT r.* FROM continuum.runs r JOIN continuum.jobs j ON j.run_id = r.id
       WHERE r.status IN ('QUEUED', 'RECOVERING') AND j.status = 'PENDING'
+        AND (${supportsWorkspace} OR r.config_json->>'fixtureId' <> ${workspaceFixtureId})
         AND j.available_at <= clock_timestamp()
       ORDER BY j.available_at, j.id LIMIT 1 FOR UPDATE OF r SKIP LOCKED
     `)
@@ -108,6 +115,8 @@ export function claimStep(
       fence,
       logicalIndex: job.logical_index,
       action: job.action,
+      fixtureId: run.config_json.fixtureId,
+      checkpointId: run.current_checkpoint_id,
       task: run.task,
     };
   });
@@ -164,7 +173,19 @@ export function heartbeat(db: Database, claim: Claim, leaseMs: number) {
   });
 }
 
-export function commitStep(db: Database, claim: Claim, result: StepResult) {
+async function ensureUnexpired(tx: Transaction, expiresAt: string | null) {
+  const lease = await tx.execute<{ active: boolean }>(sql`
+    SELECT ${expiresAt}::timestamptz > clock_timestamp() AS active
+  `);
+  if (!lease.rows[0]?.active) throw new LeaseExpiredDuringCommit();
+}
+
+export function commitStep(
+  db: Database,
+  claim: Claim,
+  result: StepResult,
+  artifact?: WorkspaceArtifact,
+) {
   return transact(db, async (tx) => {
     const locked = await lockClaim(tx, claim);
     if (!locked) return "stale" as const;
@@ -177,11 +198,39 @@ export function commitStep(db: Database, claim: Claim, result: StepResult) {
     )
       return "stale" as const;
 
-    const nextAction = scriptedActions[run.next_step_index + 1];
+    if (run.current_checkpoint_id !== claim.checkpointId)
+      return "stale" as const;
+    if (run.config_json.fixtureId === workspaceFixtureId) {
+      const prior =
+        claim.checkpointId &&
+        (await getWorkspaceCheckpoint(tx, run.id, claim.checkpointId));
+      if (
+        !prior ||
+        !artifact ||
+        !("kind" in result) ||
+        result.kind !== claim.action ||
+        prior.imageDigest !== artifact.imageDigest ||
+        (result.kind === "apply_patch") === (prior.digest === artifact.digest)
+      ) {
+        throw new Error(
+          "Workspace completion does not match its claimed checkpoint",
+        );
+      }
+    } else if (artifact || !("count" in result)) {
+      throw new Error("Pure completion has unexpected workspace data");
+    }
+    const nextAction = fixturePlan(run.config_json.fixtureId)[
+      run.next_step_index + 1
+    ];
+    const testsFailed =
+      "kind" in result &&
+      result.kind === "run_tests" &&
+      (result.exitCode !== 0 || result.timedOut);
     const next = reduceRun(runState(run), {
       type: "commit",
       final: !nextAction,
       budgetExhausted: run.next_step_index + 1 >= run.budget_json.maxSteps,
+      failed: testsFailed,
     });
     if (!next) return "stale" as const;
 
@@ -208,6 +257,27 @@ export function commitStep(db: Database, claim: Claim, result: StepResult) {
       claim.stepId,
       attempt.id,
     );
+    if (artifact) {
+      const seq = await appendEvent(
+        tx,
+        run.id,
+        "checkpoint.committed",
+        {
+          stepIndex: claim.logicalIndex,
+          digest: artifact.digest,
+        },
+        claim.stepId,
+        attempt.id,
+      );
+      await appendCheckpoint(
+        tx,
+        run.id,
+        claim.logicalIndex,
+        claim.checkpointId,
+        seq,
+        artifact,
+      );
+    }
 
     if (nextAction && (next.status === "QUEUED" || next.status === "PAUSED")) {
       await enqueueStep(tx, run.id, run.next_step_index + 1, nextAction);
@@ -216,18 +286,67 @@ export function commitStep(db: Database, claim: Claim, result: StepResult) {
     if (next.status === "SUCCEEDED")
       await appendEvent(tx, run.id, "run.succeeded");
     if (next.status === "FAILED")
-      await appendEvent(tx, run.id, "run.failed", { code: "BUDGET_EXHAUSTED" });
+      await appendEvent(tx, run.id, "run.failed", {
+        code: testsFailed ? "TOOL_EXIT" : "BUDGET_EXHAUSTED",
+      });
 
     // The original lease must cover the transaction's writes, including enqueuing the next step.
-    const lease = await tx.execute<{ active: boolean }>(sql`
-      SELECT ${locked.expiresAt}::timestamptz > clock_timestamp() AS active
-    `);
-    if (!lease.rows[0]?.active) throw new LeaseExpiredDuringCommit();
+    await ensureUnexpired(tx, locked.expiresAt);
     return "committed" as const;
   }).catch((error: unknown) => {
     if (error instanceof LeaseExpiredDuringCommit) return "stale" as const;
     throw error;
   });
+}
+
+export function failStep(
+  db: Database,
+  claim: Claim,
+  code: "ARTIFACT_CORRUPT" | "SANDBOX_POLICY",
+) {
+  return transact(db, async (tx) => {
+    const locked = await lockClaim(tx, claim);
+    if (
+      !locked ||
+      locked.run.current_fence !== claim.fence ||
+      locked.run.next_step_index !== claim.logicalIndex ||
+      locked.attempt.status !== "RUNNING"
+    )
+      return;
+    const next = reduceRun(runState(locked.run), { type: "fail" });
+    if (!next) return;
+    const failed = await tx.execute(sql`
+      UPDATE continuum.jobs SET status = 'FAILED', lease_owner = NULL, lease_expires_at = NULL,
+        updated_at = clock_timestamp() WHERE ${liveLease(claim)}
+    `);
+    if (!failed.rowCount) return;
+    await tx.execute(sql`
+      UPDATE continuum.attempts SET status = 'FAILED', ended_at = clock_timestamp(), error_class = ${code}
+      WHERE id = ${claim.attemptId}
+    `);
+    await updateRun(tx, locked.run, next, { invalidateFence: true });
+    await appendEvent(
+      tx,
+      claim.runId,
+      "attempt.failed",
+      { code },
+      claim.stepId,
+      claim.attemptId,
+    );
+    await appendEvent(tx, claim.runId, "run.failed", { code });
+    await ensureUnexpired(tx, locked.expiresAt);
+  }).catch((error: unknown) => {
+    if (!(error instanceof LeaseExpiredDuringCommit)) throw error;
+  });
+}
+
+export async function isLiveAttempt(db: Database, attemptId: string) {
+  const result = await db.execute(sql`
+    SELECT 1 FROM continuum.attempts a JOIN continuum.jobs j ON j.id = a.job_id
+    WHERE a.id = ${attemptId} AND a.status = 'RUNNING' AND j.status = 'LEASED'
+      AND a.fence = j.fence AND a.worker_id = j.lease_owner AND j.lease_expires_at > clock_timestamp()
+  `);
+  return result.rowCount === 1;
 }
 
 export function reapExpiredStep(db: Database, retryBaseMs = 1000) {

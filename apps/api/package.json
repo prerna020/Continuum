@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@continuum/artifacts": "workspace:*",
     "@continuum/contracts": "workspace:*",
     "@continuum/db": "workspace:*",
     "fastify": "5.12.8",

@@ -1,4 +1,4 @@
-import type { EventType, RunStatus } from "@continuum/contracts";
+import type { EventType, FixtureId, RunStatus } from "@continuum/contracts";
 import { isTerminal } from "@continuum/runtime";
 import { sql } from "drizzle-orm";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,7 +15,8 @@ export type RunRow = {
   pause_requested: boolean;
   next_step_index: number;
   current_fence: number;
-  config_json: { fixtureId: string; scriptVersion: 1; provider: "scripted" };
+  current_checkpoint_id: string | null;
+  config_json: { fixtureId: FixtureId; scriptVersion: 1; provider: "scripted" };
   budget_json: { maxSteps: number };
   created_at: Date;
   updated_at: Date;
@@ -53,15 +54,18 @@ export async function appendEvent(
   stepId: string | null = null,
   attemptId: string | null = null,
 ) {
-  await tx.execute(sql`
+  const inserted = await tx.execute<{ seq: number }>(sql`
     WITH cursor AS (
       UPDATE continuum.runs SET next_event_seq = next_event_seq + 1 WHERE id = ${runId}
       RETURNING next_event_seq - 1 AS seq
     )
     INSERT INTO continuum.events (run_id, seq, kind, step_id, attempt_id, payload_json, created_at)
     SELECT ${runId}::uuid, seq, ${type}::continuum.event_type, ${stepId}::uuid, ${attemptId}::uuid,
-           ${JSON.stringify(payload)}::jsonb, clock_timestamp() FROM cursor
+           ${JSON.stringify(payload)}::jsonb, clock_timestamp() FROM cursor RETURNING seq
   `);
+  const row = inserted.rows[0];
+  if (!row) throw new Error("Event insertion returned no sequence");
+  return row.seq;
 }
 
 export async function updateRun(

@@ -15,6 +15,13 @@
       "when": 1795951659322,
       "tag": "0001_durable_scheduler",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795953557376,
+      "tag": "0002_workspace_checkpoints",
+      "breakpoints": true
     }
   ]
 }

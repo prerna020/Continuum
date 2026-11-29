@@ -417,6 +417,7 @@ it("recovers after killing a worker in a pure step and preserves the previously 
   const env = {
     ...process.env,
     DATABASE_URL: databaseUrl,
+    SANDBOX_IMAGE: "",
     LEASE_MS: "1500",
     HEARTBEAT_MS: "100",
     SWEEP_MS: "100",

@@ -6,11 +6,13 @@ import {
   localOwnerId,
   runIdSchema,
 } from "@continuum/contracts";
+import { artifactStore, calculatorFixture } from "@continuum/artifacts";
 import type { createDatabase } from "@continuum/db";
 import {
   controlRun,
   createRun,
   getRun,
+  listCheckpoints,
   listEvents,
   listRuns,
   RunError,
@@ -26,7 +28,8 @@ function fingerprint(value: string) {
 export const runRoutes: FastifyPluginAsync<{
   db: ReturnType<typeof createDatabase>["db"];
   token?: string;
-}> = async (app, { db, token }) => {
+  workspace?: { imageDigest: string; root?: string };
+}> = async (app, { db, token, workspace }) => {
   const expected = token === undefined ? undefined : fingerprint(token);
 
   app.addHook("onRequest", async (request, reply) => {
@@ -84,6 +87,13 @@ export const runRoutes: FastifyPluginAsync<{
       localOwnerId,
       key,
       createRunSchema.parse(request.body),
+      workspace &&
+        (async () => {
+          const artifact = await artifactStore(workspace.root).stage(
+            await calculatorFixture(),
+          );
+          return { ...artifact, imageDigest: workspace.imageDigest };
+        }),
     );
     return reply.code(202).send(run);
   });
@@ -98,6 +108,9 @@ export const runRoutes: FastifyPluginAsync<{
     const { after, limit } = listEventsSchema.parse(request.query);
     return listEvents(db, localOwnerId, id, after, limit);
   });
+  app.get("/runs/:id/checkpoints", (request) =>
+    listCheckpoints(db, localOwnerId, runIdSchema.parse(request.params).id),
+  );
 
   for (const action of ["pause", "resume", "cancel"] as const) {
     app.post(`/runs/:id/${action}`, (request) => {

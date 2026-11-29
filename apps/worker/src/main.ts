@@ -1,6 +1,8 @@
 import { createDatabase, getDatabaseUrl } from "@continuum/db";
+import { getSandboxImage } from "@continuum/contracts";
 import { randomUUID } from "node:crypto";
 import { runWorker } from "./worker.ts";
+import { workspaceExecutor } from "./workspace.ts";
 
 function milliseconds(name: string, fallback: number) {
   const value = Number(process.env[name] ?? fallback);
@@ -18,10 +20,9 @@ const sweepMs = milliseconds("SWEEP_MS", 5000);
 if (heartbeatMs > leaseMs / 2)
   throw new Error("HEARTBEAT_MS must be at most half of LEASE_MS.");
 
-const { db, pool } = createDatabase(
-  getDatabaseUrl(process.env.DATABASE_URL),
-  2000,
-);
+const databaseUrl = getDatabaseUrl(process.env.DATABASE_URL);
+const image = getSandboxImage(process.env.SANDBOX_IMAGE);
+const { db, pool } = createDatabase(databaseUrl, 2000);
 const shutdown = new AbortController();
 const id = randomUUID();
 const stop = () => shutdown.abort();
@@ -42,6 +43,9 @@ try {
     sweepMs,
     pollMs: 200,
     signal: shutdown.signal,
+    workspace: image
+      ? workspaceExecutor(db, databaseUrl, process.env.ARTIFACT_ROOT)
+      : undefined,
   });
 } finally {
   await pool.end();

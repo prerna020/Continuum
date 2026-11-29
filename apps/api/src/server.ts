@@ -1,11 +1,14 @@
 import { buildApp } from "./app.ts";
 import { getApiToken, loadApiConfig } from "./config.ts";
+import { getSandboxImage } from "@continuum/contracts";
 
 const config = loadApiConfig(process.env);
+const imageDigest = getSandboxImage(process.env.SANDBOX_IMAGE);
 const app = buildApp(
   config.databaseUrl,
   { level: config.logLevel },
   getApiToken(process.env.API_AUTH_TOKEN),
+  imageDigest ? { imageDigest, root: process.env.ARTIFACT_ROOT } : undefined,
 );
 
 async function shutdown() {

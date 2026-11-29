@@ -10,6 +10,8 @@
     "dev:api": "node --env-file=.env --watch apps/api/src/server.ts",
     "start:api": "node --env-file=.env apps/api/src/server.ts",
     "start:worker": "node --env-file=.env apps/worker/src/main.ts",
+    "sandbox:build": "docker build --target production -f infra/sandbox/Dockerfile -t continuum-sandbox:phase2 .",
+    "sandbox:build:fault": "docker build --target fault-fixture -f infra/sandbox/Dockerfile -t continuum-sandbox:phase2-fault .",
     "dev:web": "pnpm --filter @continuum/web dev",
     "build": "pnpm --filter @continuum/web build",
     "start:web": "pnpm --filter @continuum/web start",
@@ -19,10 +21,13 @@
     "lint": "eslint .",
     "typecheck": "tsc --noEmit && pnpm --filter @continuum/web typecheck",
     "test": "vitest run --project unit",
-    "test:integration": "node --env-file=.env node_modules/vitest/vitest.mjs run --project integration"
+    "test:integration": "node --env-file=.env node_modules/vitest/vitest.mjs run --project integration",
+    "test:sandbox": "node --env-file=.env node_modules/vitest/vitest.mjs run --project sandbox"
   },
   "devDependencies": {
     "@continuum/contracts": "workspace:*",
+    "@continuum/artifacts": "workspace:*",
+    "@continuum/sandbox": "workspace:*",
     "@continuum/db": "workspace:*",
     "@continuum/runtime": "workspace:*",
     "@types/node": "24.19.4",
