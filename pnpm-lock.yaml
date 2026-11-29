@@ -8,6 +8,9 @@ importers:
 
   .:
     devDependencies:
+      '@continuum/artifacts':
+        specifier: workspace:*
+        version: link:packages/artifacts
       '@continuum/contracts':
         specifier: workspace:*
         version: link:packages/contracts
@@ -17,6 +20,9 @@ importers:
       '@continuum/runtime':
         specifier: workspace:*
         version: link:packages/runtime
+      '@continuum/sandbox':
+        specifier: workspace:*
+        version: link:packages/sandbox
       '@types/node':
         specifier: 24.19.4
         version: 24.19.4
@@ -38,6 +44,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@continuum/artifacts':
+        specifier: workspace:*
+        version: link:../../packages/artifacts
       '@continuum/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -78,12 +87,23 @@ importers:
 
   apps/worker:
     dependencies:
+      '@continuum/artifacts':
+        specifier: workspace:*
+        version: link:../../packages/artifacts
+      '@continuum/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
       '@continuum/db':
         specifier: workspace:*
         version: link:../../packages/db
       '@continuum/runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
+      '@continuum/sandbox':
+        specifier: workspace:*
+        version: link:../../packages/sandbox
+
+  packages/artifacts: {}
 
   packages/contracts:
     dependencies:
@@ -115,6 +135,15 @@ importers:
 
   packages/runtime:
     dependencies:
+      '@continuum/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/sandbox:
+    dependencies:
+      '@continuum/artifacts':
+        specifier: workspace:*
+        version: link:../artifacts
       '@continuum/contracts':
         specifier: workspace:*
         version: link:../contracts

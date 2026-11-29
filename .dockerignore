@@ -1,0 +1,10 @@
+**
+!infra/
+!infra/sandbox/
+!infra/sandbox/Dockerfile
+!infra/sandbox/runner.ts
+!infra/sandbox/mid-write.mjs
+!packages/
+!packages/artifacts/
+!packages/artifacts/src/
+!packages/artifacts/src/snapshot.ts
