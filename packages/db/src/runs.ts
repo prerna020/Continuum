@@ -210,6 +210,10 @@ function serializeRun(run: RunRow) {
     deadlineAt: run.deadline_at,
     parentRunId: run.parent_run_id,
     forkCheckpointId: run.fork_checkpoint_id,
+    task: run.task,
+    fixtureId: run.config_json.fixtureId,
+    provider: run.config_json.provider,
+    checkpointId: run.current_checkpoint_id,
   };
 }
 
@@ -226,13 +230,18 @@ export async function listRuns(
   )`
     : sql.empty();
   const rows = (
-    await db.execute<RunRow>(sql`
-    SELECT r.* FROM continuum.runs r JOIN continuum.projects p ON p.id = r.project_id
+    await db.execute<RunRow & { recovered: boolean }>(sql`
+    SELECT r.*, EXISTS (
+      SELECT 1 FROM continuum.events e WHERE e.run_id = r.id AND e.kind = 'recovery.scheduled'
+    ) AS recovered FROM continuum.runs r JOIN continuum.projects p ON p.id = r.project_id
     WHERE p.owner_id = ${ownerId} ${status ? sql`AND r.status = ${status}` : sql.empty()} ${cursorFilter}
     ORDER BY r.created_at DESC, r.id DESC LIMIT ${limit + 1}
   `)
   ).rows;
-  const items = rows.slice(0, limit).map(serializeRun);
+  const items = rows.slice(0, limit).map((run) => ({
+    ...serializeRun(run),
+    recovered: run.recovered,
+  }));
   return {
     items,
     nextCursor: rows.length > limit ? items.at(-1)?.runId : null,
@@ -288,6 +297,9 @@ export async function runDetails(tx: Transaction, run: RunRow) {
   const steps = await readCommittedSteps(tx, runId);
   const attempts = await tx.execute<{
     attemptId: string;
+    stepId: string;
+    logicalIndex: number;
+    action: StepAction;
     fence: number;
     workerId: string;
     status: AttemptStatus;
@@ -297,10 +309,14 @@ export async function runDetails(tx: Transaction, run: RunRow) {
     reservedOutputTokens: number | null;
     observedUsage: ModelTurn["usage"];
   }>(sql`
-        SELECT id AS "attemptId", fence, worker_id AS "workerId", status, started_at AS "startedAt",
-               ended_at AS "endedAt", error_class AS "errorClass", model_output_limit AS "reservedOutputTokens",
-               observed_usage AS "observedUsage"
-        FROM continuum.attempts WHERE run_id = ${runId} ORDER BY started_at, id
+        SELECT a.id AS "attemptId", s.id AS "stepId", s.logical_index AS "logicalIndex", s.action,
+               a.fence, a.worker_id AS "workerId", a.status, a.started_at AS "startedAt",
+               a.ended_at AS "endedAt", a.error_class AS "errorClass", a.model_output_limit AS "reservedOutputTokens",
+               a.observed_usage AS "observedUsage"
+        FROM continuum.attempts a
+        JOIN continuum.jobs j ON j.run_id = a.run_id AND j.id = a.job_id
+        JOIN continuum.steps s ON s.run_id = j.run_id AND s.id = j.step_id
+        WHERE a.run_id = ${runId} ORDER BY a.started_at, a.id
     `);
   const reservations = attempts.rows.filter(
     (attempt) => attempt.reservedOutputTokens !== null,
@@ -310,10 +326,8 @@ export async function runDetails(tx: Transaction, run: RunRow) {
   );
   return {
     ...serializeRun(run),
-    task: run.task,
     config: run.config_json,
     budget: run.budget_json,
-    checkpointId: run.current_checkpoint_id,
     steps,
     attempts: attempts.rows,
     effects: await runEffects(tx, runId),
