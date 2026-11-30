@@ -12,11 +12,12 @@
     "start:worker": "node --env-file=.env apps/worker/src/main.ts",
     "start:mock-effects": "node --env-file=.env apps/mock-effects/src/main.ts",
     "demo:agent": "node --env-file=.env examples/coding-agent/run.ts",
+    "demo:recovery": "node --env-file=.env examples/coding-agent/recover.ts",
     "sandbox:build": "docker build --target production -f infra/sandbox/Dockerfile -t continuum-sandbox:phase2 .",
     "sandbox:build:fault": "docker build --target fault-fixture -f infra/sandbox/Dockerfile -t continuum-sandbox:phase2-fault .",
-    "dev:web": "pnpm --filter @continuum/web dev",
+    "dev:web": "node --env-file-if-exists=.env apps/web/node_modules/next/dist/bin/next dev apps/web --hostname 127.0.0.1",
     "build": "pnpm --filter @continuum/web build",
-    "start:web": "pnpm --filter @continuum/web start",
+    "start:web": "node --env-file-if-exists=.env apps/web/node_modules/next/dist/bin/next start apps/web --hostname 127.0.0.1",
     "db:generate": "pnpm --filter @continuum/db db:generate",
     "db:migrate": "node --env-file=.env packages/db/src/migrate.ts",
     "format:check": "prettier --check .",
@@ -24,7 +25,8 @@
     "typecheck": "tsc --noEmit && pnpm --filter @continuum/web typecheck",
     "test": "vitest run --project unit",
     "test:integration": "node --env-file=.env node_modules/vitest/vitest.mjs run --project integration",
-    "test:sandbox": "node --env-file=.env node_modules/vitest/vitest.mjs run --project sandbox"
+    "test:sandbox": "node --env-file=.env node_modules/vitest/vitest.mjs run --project sandbox",
+    "test:e2e": "node --env-file=.env node_modules/@playwright/test/cli.js test"
   },
   "devDependencies": {
     "@continuum/effects": "workspace:*",
@@ -34,6 +36,8 @@
     "@continuum/sandbox": "workspace:*",
     "@continuum/db": "workspace:*",
     "@continuum/runtime": "workspace:*",
+    "@continuum/sdk": "workspace:*",
+    "@playwright/test": "1.65.1",
     "@types/node": "24.19.4",
     "eslint": "10.16.0",
     "prettier": "3.10.1",

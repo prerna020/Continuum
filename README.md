@@ -22,7 +22,7 @@ docker compose --env-file .env -f infra/compose.yaml up -d --wait
 pnpm db:migrate
 ```
 
-Run `pnpm dev:api`, `pnpm start:worker`, and optionally `pnpm dev:web` in separate terminals. The API defaults to `http://127.0.0.1:4000`, and the web shell is at `http://127.0.0.1:3000`.
+Run `pnpm dev:api`, `pnpm start:worker`, and optionally `pnpm dev:web` in separate terminals. The API defaults to `http://127.0.0.1:4000`, and the debugger is at `http://127.0.0.1:3000`. The web command reads the root `.env` so its server can authenticate requests to the API.
 
 ```sh
 curl --fail http://127.0.0.1:4000/health/live
@@ -81,6 +81,103 @@ The smoke runner allows up to four model attempts and 14 committed steps. Each p
 
 See [ADR 0004](docs/adr/0004-durable-agent-loop.md) for provider, tool, and retry decisions.
 
+## Try a mock external effect
+
+Set `MOCK_EFFECT_TOKEN` to a generated token of at least 32 characters in the ignored `.env`. The service defaults to loopback port `4010` and uses a separate PostgreSQL schema. Start it in another terminal, then restart the API and worker so they read the same settings.
+
+```powershell
+corepack.cmd pnpm start:mock-effects
+```
+
+Use the existing authenticated run example with a fresh idempotency key and `provider: "scripted"`. The two fixture IDs exercise different policies.
+
+- `effect-idempotent` deliberately loses the first response after applying the effect. The worker retries with the same key and obtains the original receipt.
+- `effect-unsafe` loses the same response and moves to `BLOCKED`. The worker waits for an operator decision.
+
+Read `GET /v1/runs/{runId}` to find the effect ID and outcome. To accept the service's receipt, send an authenticated POST to `/v1/runs/{runId}/effects/{effectId}/resolve` with the JSON body `{"decision":"confirm_applied","note":"Verified the mock application"}`. The API checks the service ledger before storing the decision. To exercise verified non-execution, submit `effect-unsafe` with `effectFault: "drop_before_apply"`, then use `confirm_not_applied` with an audit note. The service seals the old generation before the worker can dispatch a new one. A blocked run can also be canceled.
+
+New runs have a ten-minute wall-clock deadline by default, including time spent paused or blocked. A smaller `budget.deadlineMs` is available for local tests. See [ADR 0005](docs/adr/0005-effect-safety.md) for the effect and usage model.
+
+## Fork, inspect, and compare
+
+Run the scripted calculator demo and keep its run ID. With the API and worker running, the following PowerShell commands find the initial checkpoint and create two branches with different repair instructions.
+
+```powershell
+$continuumToken = node --env-file=.env -p 'process.env.API_AUTH_TOKEN'
+$continuumHeaders = @{ Authorization = "Bearer $continuumToken" }
+$continuumBase = 'http://127.0.0.1:4000/v1'
+$parentId = Read-Host 'Calculator run ID'
+$checkpoints = Invoke-RestMethod "$continuumBase/runs/$parentId/checkpoints" -Headers $continuumHeaders
+$initialId = ($checkpoints.items | Where-Object stepIndex -eq -1).checkpointId
+
+function New-CalculatorBranch($instruction) {
+  $requestHeaders = $continuumHeaders + @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() }
+  $body = @{ checkpointId = $initialId; instruction = $instruction } | ConvertTo-Json
+  Invoke-RestMethod "$continuumBase/runs/$parentId/fork" -Method Post -Headers $requestHeaders -ContentType 'application/json' -Body $body
+}
+$leftBranch = New-CalculatorBranch 'Use addition.'
+$rightBranch = New-CalculatorBranch 'Use negated subtraction.'
+```
+
+Check `GET /v1/runs/{runId}` for each child until both are `SUCCEEDED`. Then compare the latest committed workspaces.
+
+```powershell
+Invoke-RestMethod "$continuumBase/runs/$($leftBranch.runId)/compare?otherRunId=$($rightBranch.runId)" -Headers $continuumHeaders |
+  ConvertTo-Json -Depth 8
+```
+
+For historical inspection, read `GET /v1/runs/{runId}/replay?checkpointId={checkpointId}`. You can page events with `after` and `limit`. The checkpoint endpoints `GET /v1/checkpoints/{checkpointId}/files` and `/file?path=calculator.mjs` return metadata and bounded text previews. See [ADR 0006](docs/adr/0006-checkpoint-forks.md) for state inheritance and comparison limits.
+
+## Use the debugger
+
+Open the local debugger and choose **New run**. **Broken calculator** with **Scripted** uses the pinned Docker sandbox and requires no model key. Use **Text analysis** to try the controls without a sandbox. The live timeline streams committed events, and its inspector shows the selected event, model observations, tool results, and logs.
+
+Choose an earlier checkpoint under **Checkpoints** to inspect its files or load read-only replay. **Fork checkpoint** starts a new run from that boundary. To demonstrate two passing implementations, let a scripted parent finish, fork its initial checkpoint with the instruction `Use negated subtraction.`, and then select **Branches** and **Compare**.
+
+Use **Unsafe mock effect** with the mock service running to see the run block on an uncertain response. The debugger asks for an audit note and verifies the operator's decision against the mock ledger.
+
+### Run a recovery demo
+
+With local PostgreSQL running, build the debugger and the sandbox images. The lab creates its own database, artifact directory, and loopback debugger URL. It needs a PostgreSQL role with permission to create a database.
+
+```sh
+pnpm build
+pnpm sandbox:build
+pnpm sandbox:build:fault
+pnpm demo:recovery worker
+# Or interrupt a sandbox during a partial patch write
+pnpm demo:recovery sandbox
+```
+
+Open the printed debugger URL, then press Enter at the fault barrier. Inspect the expired attempt, checkpoint used for recovery, replacement attempt, and committed test result. Press Enter again to close the lab and remove its disposable resources.
+
+### Use the TypeScript SDK
+
+The private workspace package `@continuum/sdk` uses Node.js `fetch` and the existing HTTP API. Load the API token from your local environment for direct Node clients.
+
+```ts
+import { ContinuumClient } from "@continuum/sdk";
+
+const client = new ContinuumClient({
+  baseUrl: "http://127.0.0.1:4000",
+  token: process.env.API_AUTH_TOKEN,
+});
+const run = await client.runs.create(
+  {
+    projectId: "855513ba-7d7d-4255-a766-e65112d3e59c",
+    fixtureId: "broken-calculator",
+    provider: "scripted",
+    task: "Repair the calculator.",
+  },
+  { idempotencyKey: "calculator-001" },
+);
+for await (const event of client.runs.events(run.runId)) {
+  console.log(event.seq, event.type);
+}
+```
+
+`runs.events` pages through persisted history until it reaches an incomplete page. For live updates, the dashboard opens the SSE route through its local server proxy. Direct SSE clients must send the API authorization header and can reconnect using `Last-Event-ID`.
+
 ## Verification
 
 ```sh
@@ -97,16 +194,25 @@ pnpm sandbox:build:fault
 pnpm test:sandbox
 ```
 
-The integration and sandbox suites require a local PostgreSQL role with permission to create a temporary test database. Health checks use the database in `DATABASE_URL`, and scheduler and sandbox scenarios use disposable databases. The fault image is for the sandbox test suite. The production web shell can be served with `pnpm start:web` after building it.
+The integration and sandbox suites require a local PostgreSQL role with permission to create a temporary test database. Health checks use the database in `DATABASE_URL`, and scheduler and sandbox scenarios use disposable databases. Serve the production debugger with `pnpm start:web` after building it.
 
 Run `pnpm db:generate` after changing the Drizzle schema and review the resulting SQL and metadata in `packages/db/migrations`. Apply migrations before checking readiness. Reapplying the migration command to an up-to-date database is safe.
 
+After the production web build and both sandbox images are available, install Chromium and run the Phase 6 browser gate with PostgreSQL running.
+
+```sh
+pnpm exec playwright install chromium
+pnpm test:e2e
+```
+
+Playwright starts its own loopback services and disposable databases with the free scripted provider. On Linux CI, the install command also uses `--with-deps`.
+
 ## Stop and reset
 
-Stop the worker, web, and API processes with Ctrl+C. A worker that stops with a lease leaves it eligible for recovery after expiry. Run `docker compose --env-file .env -f infra/compose.yaml down` to stop PostgreSQL and retain its data volume.
+Stop the worker, mock effect service, web, and API processes with Ctrl+C. A worker that stops with a lease leaves it eligible for recovery after expiry. Run `docker compose --env-file .env -f infra/compose.yaml down` to stop PostgreSQL and retain its data volume.
 
 A reset permanently deletes the local PostgreSQL volume. Back up any needed data and explicitly confirm that you intend to delete it before running `docker compose --env-file .env -f infra/compose.yaml down --volumes`. Start PostgreSQL and apply migrations again to initialize a fresh database.
 
-Back up PostgreSQL and the artifact directory together with workers stopped. Retain the pinned images referenced by active checkpoints. During an application rollback, leave the additive migrations in place and quiesce Phase 3 agent runs before starting an older worker.
+Back up PostgreSQL and the artifact directory together with workers stopped. Retain the pinned images referenced by active checkpoints. During an application rollback, leave the additive migrations in place and quiesce agent and effect runs before starting an older worker.
 
 See the [project specification](project_specs.md), [as-built architecture](docs/architecture.md), and [implementation progress](docs/PROGRESS.md).

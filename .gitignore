@@ -3,6 +3,8 @@ node_modules/
 next-env.d.ts
 *.tsbuildinfo
 coverage/
+playwright-report/
+test-results/
 .continuum/
 .env
 .env.*
