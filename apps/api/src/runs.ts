@@ -36,11 +36,15 @@ import {
   listCheckpoints,
   listEvents,
   listRuns,
+  ownedRun,
+  readEvents,
   RunError,
 } from "@continuum/db/runs";
 import type { FastifyPluginAsync } from "fastify";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 
 function fingerprint(value: string) {
   return createHash("sha256").update(value).digest();
@@ -65,6 +69,12 @@ export const runRoutes: FastifyPluginAsync<{
 }> = async (app, { db, token, workspace, remote, effects }) => {
   const expected = token === undefined ? undefined : fingerprint(token);
   const store = artifactStore(workspace?.root);
+  const streams = new Set<() => void>();
+  let closing = false;
+  app.addHook("preClose", async () => {
+    closing = true;
+    for (const disconnect of streams) disconnect();
+  });
 
   app.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -172,6 +182,64 @@ export const runRoutes: FastifyPluginAsync<{
     const { id } = runIdSchema.parse(request.params);
     const { after, limit } = listEventsSchema.parse(request.query);
     return listEvents(db, localOwnerId, id, after, limit);
+  });
+  app.get("/runs/:id/stream", async (request, reply) => {
+    const { id } = runIdSchema.parse(request.params);
+    const { after, limit } = listEventsSchema.parse(request.query);
+    const header = request.headers["last-event-id"];
+    const last =
+      header === undefined
+        ? 0
+        : listEventsSchema.parse({
+            after: z.string().regex(/^\d+$/).parse(header),
+          }).after;
+    await ownedRun(db, localOwnerId, id);
+    if (closing)
+      throw new RunError(503, "API_UNAVAILABLE", "The API is shutting down.");
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    let cursor = Math.max(after, last);
+    let heartbeatAt = performance.now() + 10000;
+    async function* events() {
+      try {
+        yield ": connected\nretry: 1000\n\n";
+        while (!signal.aborted) {
+          const page = await readEvents(db, id, cursor, limit);
+          for (const event of page.items) {
+            if (signal.aborted) return;
+            cursor = event.seq;
+            yield `id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`;
+          }
+          if (page.items.length) heartbeatAt = performance.now() + 10000;
+          if (performance.now() >= heartbeatAt) {
+            heartbeatAt = performance.now() + 10000;
+            yield ": heartbeat\n\n";
+          }
+          if (page.items.length < limit)
+            await delay(350, undefined, { signal });
+        }
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    }
+    const body = Readable.from(events(), { objectMode: false });
+    const disconnect = () => {
+      controller.abort();
+      body.destroy();
+    };
+    streams.add(disconnect);
+    reply.raw.once("close", disconnect);
+    body.once("close", () => {
+      controller.abort();
+      streams.delete(disconnect);
+      reply.raw.off("close", disconnect);
+    });
+    return reply
+      .header("Content-Type", "text/event-stream; charset=utf-8")
+      .header("Cache-Control", "no-cache, no-transform")
+      .header("X-Accel-Buffering", "no")
+      .send(body);
   });
   app.get("/runs/:id/checkpoints", (request) =>
     listCheckpoints(db, localOwnerId, runIdSchema.parse(request.params).id),

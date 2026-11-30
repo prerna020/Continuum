@@ -25,6 +25,17 @@ import { sandboxRunner, SandboxLostError } from "@continuum/sandbox";
 import type { SandboxRunner } from "@continuum/sandbox";
 import { createHash } from "node:crypto";
 
+export function workspaceScope(databaseUrl: string) {
+  const address = new URL(databaseUrl);
+  address.username = "";
+  address.password = "";
+  address.search = "";
+  return createHash("sha256")
+    .update(address.toString())
+    .digest("hex")
+    .slice(0, 24);
+}
+
 export function workspaceExecutor(
   db: ReturnType<typeof createDatabase>["db"],
   databaseUrl: string,
@@ -38,15 +49,7 @@ export function workspaceExecutor(
   } = {},
 ) {
   const store = artifactStore(root);
-  const address = new URL(databaseUrl);
-  address.username = "";
-  address.password = "";
-  address.search = "";
-  const scope = createHash("sha256")
-    .update(address.toString())
-    .digest("hex")
-    .slice(0, 24);
-  const runner = sandboxRunner(scope);
+  const runner = sandboxRunner(workspaceScope(databaseUrl));
 
   return {
     sweep: () => runner.sweep((attemptId) => isLiveAttempt(db, attemptId)),
