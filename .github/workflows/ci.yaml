@@ -45,6 +45,8 @@ jobs:
       - run: pnpm sandbox:build
       - run: pnpm sandbox:build:fault
       - run: pnpm test:sandbox
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
 
       - name: Stop PostgreSQL
         if: always() && hashFiles('.env') != ''
