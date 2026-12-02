@@ -10,6 +10,7 @@
     "infra/sandbox/*.ts",
     "examples/coding-agent/*.ts",
     "packages/**/*.ts",
+    "scripts/*.ts",
     "tests/**/*.ts",
     "vitest.config.ts",
     "playwright.config.ts"

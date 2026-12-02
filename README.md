@@ -1,6 +1,6 @@
 # Continuum
 
-Continuum is a project to build a durable execution runtime for AI agents. The local scheduler runs deterministic tasks, records committed steps in PostgreSQL, and restores sandbox workspaces from verified checkpoints after a worker loses its lease.
+Continuum is a durable execution runtime for AI agents. PostgreSQL records committed steps, and workers restore verified sandbox checkpoints after losing a lease. See the [architecture](docs/architecture.md), [Phase 7 verification](docs/PROGRESS.md#phase-7--hardening-and-evidence), and [raw benchmark results](docs/benchmark-results.json).
 
 ## Local setup
 
@@ -29,7 +29,7 @@ curl --fail http://127.0.0.1:4000/health/live
 curl --fail http://127.0.0.1:4000/health/ready
 ```
 
-Use `curl.exe` in Windows PowerShell. Liveness returns HTTP 200 when the API responds. Readiness returns HTTP 200 when the PostgreSQL scheduler schema is available, and HTTP 503 when the probe fails.
+Use `curl.exe` in Windows PowerShell. Liveness returns HTTP 200 when the API responds. Readiness checks the PostgreSQL schema and access to workspace storage when the sandbox is enabled. `GET /metrics` returns durable scheduler counts using the same bearer token as the runs API.
 
 ## Run the scripted task
 
@@ -149,7 +149,7 @@ pnpm demo:recovery worker
 pnpm demo:recovery sandbox
 ```
 
-Open the printed debugger URL, then press Enter at the fault barrier. Inspect the expired attempt, checkpoint used for recovery, replacement attempt, and committed test result. Press Enter again to close the lab and remove its disposable resources.
+Open the printed debugger URL, then press Enter at the fault barrier. The worker demo stops during the test step after the patch is committed. The sandbox demo interrupts a partial patch write. Inspect the expired attempt, recovery checkpoint, replacement attempt, and committed test result. Press Enter again to close the lab and remove its disposable resources.
 
 ### Use the TypeScript SDK
 
@@ -206,6 +206,26 @@ pnpm test:e2e
 ```
 
 Playwright starts its own loopback services and disposable databases with the free scripted provider. On Linux CI, the install command also uses `--with-deps`.
+
+### Reproduce the evidence
+
+After local setup, the production web build, and the sandbox image builds, run the benchmark on a quiet host and keep the images stable until it finishes. The defaults run 30 checkpoint/restart pairs and 100 scripted text runs per worker count. For a smoke run, append `1 10`.
+
+```sh
+pnpm benchmark .continuum/benchmark-local.json
+```
+
+To continue a partial default run with the same image and environment, use `pnpm benchmark .continuum/benchmark-local.json 30 100 --resume`.
+
+To package the debugger walkthrough privately, run the browser gate with recording enabled in PowerShell:
+
+```powershell
+$env:CONTINUUM_DEMO_EVIDENCE = "1"
+pnpm test:e2e
+Remove-Item Env:CONTINUUM_DEMO_EVIDENCE
+```
+
+Playwright writes videos and screenshots to the ignored `.continuum/demo` directory. The lab uses only the built-in scripted fixtures and local mock ledger. The release checks target loopback, a single owner, and trusted fixture code.
 
 ## Stop and reset
 

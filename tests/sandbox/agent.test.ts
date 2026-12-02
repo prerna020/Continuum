@@ -4,7 +4,13 @@ import {
   workspaceFixtureId,
 } from "@continuum/contracts";
 import { createDatabase, getDatabaseUrl } from "@continuum/db";
-import { getRun, listCheckpoints, listEvents } from "@continuum/db/runs";
+import {
+  controlRun,
+  getRun,
+  listCheckpoints,
+  listEvents,
+} from "@continuum/db/runs";
+import { artifactStore, type Artifact } from "@continuum/artifacts";
 import { getRemoteSettings } from "@continuum/providers";
 import { execFile, execFileSync, fork, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
@@ -171,6 +177,84 @@ function terminal(runId: string, status: "SUCCEEDED" | "FAILED") {
     { timeout: 14000, interval: 75 },
   );
 }
+
+it.for(["model-before", "model-after", "staged", "paused"])(
+  "preserves the last committed boundary at the %s barrier",
+  { timeout: 30000 },
+  async (mode, { onTestFinished }) => {
+    const { runId, checkpointId } = await create({ cleanup: onTestFinished });
+    const held = fork(hold, [], {
+      env: env({
+        CONTINUUM_AGENT_TEST_MODE: mode === "paused" ? "staged" : mode,
+      }),
+      execArgv: [],
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    onTestFinished(() => terminate(held));
+    const barrier = await receive<{
+      attemptId: string;
+      checkpointId: string;
+      artifact?: Artifact;
+    }>(held);
+    const before = await get(runId);
+    const history = (await listCheckpoints(db, localOwnerId, runId)).items;
+    expect(before.checkpointId).toBe(barrier.checkpointId);
+    if (mode.startsWith("model")) {
+      expect(before.steps).toEqual([]);
+      expect(before.checkpointId).toBe(checkpointId);
+      expect(before.modelUsage.reservedAttempts).toBe(
+        mode === "model-after" ? 1 : 0,
+      );
+    } else {
+      expect(barrier.artifact).toBeDefined();
+      await artifactStore(root).load(barrier.artifact!);
+      expect(
+        history.some((item) => item.digest === barrier.artifact?.digest),
+      ).toBe(false);
+    }
+
+    if (mode === "paused") {
+      expect(await controlRun(db, localOwnerId, runId, "pause")).toMatchObject({
+        pauseRequested: true,
+      });
+      held.send("continue");
+      await vi.waitFor(async () => {
+        const run = await get(runId);
+        expect(run.status).toBe("PAUSED");
+        expect(run.steps).toHaveLength(before.steps.length + 1);
+        expect(run.steps.at(-1)?.action).toBe("apply_patch");
+      });
+      await controlRun(db, localOwnerId, runId, "resume");
+    } else {
+      await terminate(held);
+      expect(await get(runId)).toMatchObject({
+        checkpointId: before.checkpointId,
+        steps: before.steps,
+      });
+      const worker = spawn(process.execPath, [entry], {
+        env: env(),
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      onTestFinished(() => terminate(worker));
+    }
+
+    const run = await terminal(runId, "SUCCEEDED");
+    expect(run.steps.slice(0, before.steps.length)).toEqual(before.steps);
+    expect(
+      run.steps.filter((step) => step.action === "apply_patch"),
+    ).toHaveLength(1);
+    expect(
+      run.attempts.find((attempt) => attempt.attemptId === barrier.attemptId)
+        ?.status,
+    ).toBe(mode === "paused" ? "COMMITTED" : "EXPIRED");
+    expect(run.modelUsage.reservedAttempts).toBe(
+      mode === "model-after" ? 4 : 3,
+    );
+    expect(
+      run.steps.find((step) => step.action === "run_tests")?.result,
+    ).toMatchObject({ exitCode: 0 });
+  },
+);
 
 it("recovers a batched scripted run across an actual worker kill and a sandbox kill without replaying committed actions", async ({
   onTestFinished,

@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { runWorker } from "../../apps/worker/src/worker.ts";
 
 const { db, pool } = createDatabase(getDatabaseUrl(process.env.DATABASE_URL));
+pool.on("error", () => {});
 try {
   await runWorker(db, {
     id: randomUUID(),
@@ -24,7 +25,10 @@ try {
         await new Promise((_resolve, reject) => {
           signal.addEventListener(
             "abort",
-            () => reject(Error("Test worker lost its lease")),
+            () => {
+              if (process.connected) process.send?.("lease-lost");
+              reject(Error("Test worker lost its lease"));
+            },
             { once: true },
           );
         });

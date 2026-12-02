@@ -180,6 +180,16 @@ it("deduplicates concurrent authenticated creates and serves scoped pages and st
     cursor: 3,
   });
   expect((await send()).json()).toEqual(accepted);
+  expect((await app.inject({ url: "/metrics" })).statusCode).toBe(401);
+  const metrics = await app.inject({ url: "/metrics", headers });
+  expect(metrics.statusCode).toBe(200);
+  expect(metrics.headers["cache-control"]).toBe("no-store");
+  expect(metrics.json()).toMatchObject({
+    attemptsClaimed: "0",
+    queuedJobs: "1",
+    activeLeases: "0",
+    runsByStatus: { CANCELED: 1, QUEUED: 1 },
+  });
 });
 
 it("serializes independent workers and commits exactly one result and next job", async () => {
@@ -243,6 +253,32 @@ it("rolls back the accepted result and job transition if the next job cannot be 
   expect(
     requireClaim(await claimStep(second.db, randomUUID(), 10000)).logicalIndex,
   ).toBe(1);
+});
+
+it("recovers a lost commit acknowledgement by retrying the same fenced commit", async () => {
+  const { runId } = await create();
+  const attempt = requireClaim(await claimStep(db, randomUUID(), 10000));
+  const transaction = second.db.transaction.bind(second.db);
+  const discard = vi
+    .spyOn(second.db, "transaction")
+    .mockImplementationOnce(async (...args) => {
+      await transaction(...args);
+      throw new Error("Commit acknowledgement dropped");
+    });
+  try {
+    await expect(commitStep(second.db, attempt, result)).rejects.toThrow(
+      "Commit acknowledgement dropped",
+    );
+  } finally {
+    discard.mockRestore();
+  }
+  expect(await commitStep(db, attempt, result)).toBe("already_committed");
+  expect((await get(runId)).steps).toMatchObject([{ logicalIndex: 0, result }]);
+  expect(
+    (await events(runId)).items.filter(
+      (event) => event.type === "step.committed",
+    ),
+  ).toHaveLength(1);
 });
 
 it("rolls back a completion that crosses its lease during the transaction", async () => {
@@ -410,83 +446,122 @@ it("keeps cancellation terminal regardless of whether it or the commit wins the 
   });
 });
 
-it("recovers after killing a worker in a pure step and preserves the previously committed result", async ({
-  onTestFinished,
-}) => {
-  const { runId } = await create();
-  const env = {
-    ...process.env,
-    DATABASE_URL: databaseUrl,
-    SANDBOX_IMAGE: "",
-    LEASE_MS: "1500",
-    HEARTBEAT_MS: "100",
-    SWEEP_MS: "100",
-  };
-  const blocked = fork(
-    fileURLToPath(new URL("../chaos/hold-worker.ts", import.meta.url)),
-    [],
-    {
-      execArgv: [],
-      env,
-      stdio: ["ignore", "ignore", "inherit", "ipc"],
-    },
-  );
-  onTestFinished(() => stopChild(blocked));
-  const abort = new AbortController();
-  let barrier: { attemptId: string; logicalIndex: number };
-  try {
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]);
-    barrier = await Promise.race([
-      once(blocked, "message", { signal }).then(
-        ([message]) => message as { attemptId: string; logicalIndex: number },
-      ),
-      once(blocked, "exit", { signal }).then(() => {
-        throw new Error("Worker exited before the barrier");
-      }),
+it.for(["worker kill", "database disconnect"])(
+  "recovers after %s and preserves the previously committed result",
+  { timeout: 30000 },
+  async (fault, { onTestFinished }) => {
+    const { runId } = await create();
+    const env = {
+      ...process.env,
+      DATABASE_URL: databaseUrl,
+      SANDBOX_IMAGE: "",
+      LEASE_MS: "1500",
+      HEARTBEAT_MS: "100",
+      SWEEP_MS: "100",
+    };
+    const workerDb = new URL(databaseUrl);
+    workerDb.searchParams.set("application_name", "phase7_held_worker");
+    const blocked = fork(
+      fileURLToPath(new URL("../chaos/hold-worker.ts", import.meta.url)),
+      [],
+      {
+        execArgv: [],
+        env: { ...env, DATABASE_URL: workerDb.toString() },
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
+      },
+    );
+    onTestFinished(() => stopChild(blocked));
+    const abort = new AbortController();
+    let barrier: { attemptId: string; logicalIndex: number };
+    try {
+      const signal = AbortSignal.any([
+        abort.signal,
+        AbortSignal.timeout(12000),
+      ]);
+      barrier = await Promise.race([
+        once(blocked, "message", { signal }).then(
+          ([message]) => message as { attemptId: string; logicalIndex: number },
+        ),
+        once(blocked, "exit", { signal }).then(() => {
+          throw new Error("Worker exited before the barrier");
+        }),
+      ]);
+    } finally {
+      abort.abort();
+    }
+    expect(barrier.logicalIndex).toBe(1);
+    const before = await get(runId);
+    expect(before).toMatchObject({
+      status: "RUNNING",
+      nextStepIndex: 1,
+      steps: [{ logicalIndex: 0, result }],
+    });
+    if (fault === "database disconnect") {
+      const refused = createDatabase(workerDb.toString());
+      const aborted = once(blocked, "message", {
+        signal: AbortSignal.timeout(12000),
+      });
+      await admin.pool.query(
+        `ALTER DATABASE "${databaseName}" ALLOW_CONNECTIONS false`,
+      );
+      try {
+        const closed = await admin.pool.query(
+          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND application_name = $2",
+          [databaseName, "phase7_held_worker"],
+        );
+        expect(closed.rowCount).toBeGreaterThan(0);
+        expect((await aborted)[0]).toBe("lease-lost");
+        await expect(refused.pool.query("SELECT 1")).rejects.toMatchObject({
+          code: "55000",
+        });
+        await stopChild(blocked);
+      } finally {
+        await admin.pool.query(
+          `ALTER DATABASE "${databaseName}" ALLOW_CONNECTIONS true`,
+        );
+        await refused.pool.end();
+      }
+    } else {
+      await stopChild(blocked);
+    }
+    expect((await get(runId)).steps).toEqual(before.steps);
+
+    const replacement = spawn(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("../../apps/worker/src/main.ts", import.meta.url),
+        ),
+      ],
+      {
+        env,
+        stdio: ["ignore", "ignore", "inherit"],
+      },
+    );
+    onTestFinished(() => stopChild(replacement));
+    const recovered = await vi.waitFor(
+      async () => {
+        const snapshot = await get(runId);
+        expect(snapshot.status).toBe("SUCCEEDED");
+        return snapshot;
+      },
+      { timeout: 10000, interval: 75 },
+    );
+
+    expect(recovered.steps).toMatchObject([
+      before.steps[0],
+      { logicalIndex: 1, result: { count: 26 } },
+      { logicalIndex: 2, result: { count: 2 } },
     ]);
-  } finally {
-    abort.abort();
-  }
-  expect(barrier.logicalIndex).toBe(1);
-  const before = await get(runId);
-  expect(before).toMatchObject({
-    status: "RUNNING",
-    nextStepIndex: 1,
-    steps: [{ logicalIndex: 0, result }],
-  });
-  await stopChild(blocked);
-
-  const replacement = spawn(
-    process.execPath,
-    [fileURLToPath(new URL("../../apps/worker/src/main.ts", import.meta.url))],
-    {
-      env,
-      stdio: ["ignore", "ignore", "inherit"],
-    },
-  );
-  onTestFinished(() => stopChild(replacement));
-  const recovered = await vi.waitFor(
-    async () => {
-      const snapshot = await get(runId);
-      expect(snapshot.status).toBe("SUCCEEDED");
-      return snapshot;
-    },
-    { timeout: 10000, interval: 75 },
-  );
-
-  expect(recovered.steps).toMatchObject([
-    before.steps[0],
-    { logicalIndex: 1, result: { count: 26 } },
-    { logicalIndex: 2, result: { count: 2 } },
-  ]);
-  expect(recovered.attempts).toMatchObject([
-    { status: "COMMITTED" },
-    { attemptId: barrier.attemptId, status: "EXPIRED" },
-    { status: "COMMITTED" },
-    { status: "COMMITTED" },
-  ]);
-  const history = await events(runId);
-  expect(history.items.map((event) => event.seq)).toEqual(
-    Array.from({ length: history.cursor }, (_, index) => index + 1),
-  );
-}, 18000);
+    expect(recovered.attempts).toMatchObject([
+      { status: "COMMITTED" },
+      { attemptId: barrier.attemptId, status: "EXPIRED" },
+      { status: "COMMITTED" },
+      { status: "COMMITTED" },
+    ]);
+    const history = await events(runId);
+    expect(history.items.map((event) => event.seq)).toEqual(
+      Array.from({ length: history.cursor }, (_, index) => index + 1),
+    );
+  },
+);

@@ -1,4 +1,5 @@
 import { createDatabase, getDatabaseUrl } from "@continuum/db";
+import type { WorkspaceArtifact } from "@continuum/db/checkpoints";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { runWorker } from "../../apps/worker/src/worker.ts";
@@ -45,16 +46,25 @@ try {
     workspace: {
       ...workspace,
       async execute(claim, signal) {
-        if (mode === "branch-parent" && claim.action === "apply_patch") {
+        async function barrier(artifact?: WorkspaceArtifact) {
           const resume = once(process, "message", { signal });
           process.send?.({
             runId: claim.runId,
             checkpointId: claim.checkpointId,
+            attemptId: claim.attemptId,
+            artifact,
           });
           const [message] = await resume;
           if (message !== "continue")
-            throw new Error("Expected branch test resume signal");
+            throw new Error("Expected the test barrier to be released");
         }
+        const firstModel = claim.action === "model" && claim.logicalIndex === 0;
+        if (
+          (mode === "branch-parent" && claim.action === "apply_patch") ||
+          (mode === "after-patch" && claim.action === "run_tests") ||
+          (mode === "model-before" && firstModel)
+        )
+          await barrier();
         if (mode === "worker" && claim.action === "read_file") {
           process.send?.({
             attemptId: claim.attemptId,
@@ -68,7 +78,13 @@ try {
             );
           });
         }
-        return workspace.execute(claim, signal);
+        const outcome = await workspace.execute(claim, signal);
+        if (
+          (mode === "staged" && claim.action === "apply_patch") ||
+          (mode === "model-after" && firstModel)
+        )
+          await barrier(outcome.artifact);
+        return outcome;
       },
     },
   });

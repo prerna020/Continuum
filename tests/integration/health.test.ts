@@ -1,9 +1,23 @@
 import { livenessSchema, readinessSchema } from "@continuum/contracts";
 import { once } from "node:events";
 import { createServer } from "node:net";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { buildApp } from "../../apps/api/src/app.ts";
 import { loadApiConfig } from "../../apps/api/src/config.ts";
+
+it("reports unavailable when workspace storage is unusable", async ({
+  onTestFinished,
+}) => {
+  const { databaseUrl } = loadApiConfig(process.env);
+  const app = buildApp(databaseUrl, false, undefined, {
+    imageDigest: "sha256:" + "0".repeat(64),
+    root: fileURLToPath(import.meta.url),
+  });
+  onTestFinished(() => app.close());
+  expect((await app.inject("/health/live")).statusCode).toBe(200);
+  expect((await app.inject("/health/ready")).statusCode).toBe(503);
+});
 
 it("serves live and ready over HTTP with a migrated PostgreSQL database", async ({
   onTestFinished,
