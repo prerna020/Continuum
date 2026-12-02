@@ -40,7 +40,7 @@ import {
   readEvents,
   RunError,
 } from "@continuum/db/runs";
-import type { FastifyPluginAsync } from "fastify";
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { Readable } from "node:stream";
@@ -48,6 +48,28 @@ import { setTimeout as delay } from "node:timers/promises";
 
 function fingerprint(value: string) {
   return createHash("sha256").update(value).digest();
+}
+
+export function requireLocalToken(token?: string) {
+  const expected = token === undefined ? undefined : fingerprint(token);
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    reply.header("Cache-Control", "no-store");
+    reply.header("X-Content-Type-Options", "nosniff");
+    const supplied = /^Bearer ([!-~]+)$/i.exec(
+      request.headers.authorization ?? "",
+    )?.[1];
+    if (
+      !expected ||
+      !supplied ||
+      !timingSafeEqual(expected, fingerprint(supplied))
+    ) {
+      return reply.header("WWW-Authenticate", "Bearer").code(401).send({
+        code: "UNAUTHENTICATED",
+        message: "A valid API token is required.",
+        requestId: request.id,
+      });
+    }
+  };
 }
 
 function checkpointSummary(checkpoint: WorkspaceCheckpoint) {
@@ -67,7 +89,6 @@ export const runRoutes: FastifyPluginAsync<{
   remote?: Extract<AgentConfig, { provider: "openai-compatible" }>;
   effects?: EffectClient;
 }> = async (app, { db, token, workspace, remote, effects }) => {
-  const expected = token === undefined ? undefined : fingerprint(token);
   const store = artifactStore(workspace?.root);
   const streams = new Set<() => void>();
   let closing = false;
@@ -76,25 +97,7 @@ export const runRoutes: FastifyPluginAsync<{
     for (const disconnect of streams) disconnect();
   });
 
-  app.addHook("onRequest", async (request, reply) => {
-    reply.header("Cache-Control", "no-store");
-    reply.header("X-Content-Type-Options", "nosniff");
-    const supplied = /^Bearer ([!-~]+)$/i.exec(
-      request.headers.authorization ?? "",
-    )?.[1];
-    if (
-      !expected ||
-      !supplied ||
-      !timingSafeEqual(expected, fingerprint(supplied))
-    ) {
-      reply.header("WWW-Authenticate", "Bearer");
-      throw new RunError(
-        401,
-        "UNAUTHENTICATED",
-        "A valid API token is required.",
-      );
-    }
-  });
+  app.addHook("onRequest", requireLocalToken(token));
 
   app.setErrorHandler((error, request, reply) => {
     const requestId = request.id;

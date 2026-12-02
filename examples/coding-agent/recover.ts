@@ -27,10 +27,10 @@ try {
     { idempotencyKey: randomUUID() },
   );
   console.log("Debugger " + lab.address + "/?run=" + run.runId);
-  const held = lab.holdWorker();
+  const held = lab.holdWorker(mode === "worker" ? "run_tests" : "apply_patch");
   const barrier = await atBarrier(held);
   await input.question(
-    "Patch attempt is held. Open the debugger, then press Enter to interrupt it. ",
+    "Attempt is held. Open the debugger, then press Enter to interrupt it. ",
     { signal: stop.signal },
   );
   if (mode === "sandbox" && barrier.container) {

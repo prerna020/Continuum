@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -47,6 +48,9 @@ jobs:
       - run: pnpm test:sandbox
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:e2e
+      - name: Smoke-test the benchmark harness
+        if: github.event_name == 'workflow_dispatch'
+        run: pnpm benchmark "$RUNNER_TEMP/continuum-benchmark.json" 1 10
 
       - name: Stop PostgreSQL
         if: always() && hashFiles('.env') != ''

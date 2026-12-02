@@ -31,6 +31,8 @@ export function createDatabase(
     query_timeout: queryTimeout,
   });
 
+  // Checked-out clients emit socket errors as well as rejecting pending queries.
+  pool.on("connect", (client) => client.on("error", () => {}));
   return { db: drizzle(pool), pool };
 }
 

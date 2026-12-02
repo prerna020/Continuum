@@ -217,6 +217,9 @@ export async function startDebuggerLab(mode: "worker" | "sandbox" = "worker") {
     return {
       address,
       apiAddress,
+      databaseUrl,
+      artifactRoot,
+      imageDigest: image,
       token,
       close,
       sdk: new ContinuumClient({ baseUrl: apiAddress, token }),
@@ -229,14 +232,18 @@ export async function startDebuggerLab(mode: "worker" | "sandbox" = "worker") {
           }),
         );
       },
-      holdWorker() {
+      holdWorker(step: "apply_patch" | "run_tests" = "apply_patch") {
         return own(
           fork(join(root, "tests/chaos/hold-agent-worker.ts"), [], {
             cwd: root,
             env: {
               ...env,
               CONTINUUM_AGENT_TEST_MODE:
-                mode === "sandbox" ? "sandbox" : "branch-parent",
+                mode === "sandbox"
+                  ? "sandbox"
+                  : step === "run_tests"
+                    ? "after-patch"
+                    : "branch-parent",
             },
             execArgv: [],
             stdio: ["ignore", "ignore", "inherit", "ipc"],
