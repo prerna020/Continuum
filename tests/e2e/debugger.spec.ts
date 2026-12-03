@@ -205,25 +205,82 @@ test("creates, reconnects, controls, inspects, recovers, forks, and compares a s
       (item) => item.stepIndex === -1,
     );
     expect(initial).toBeDefined();
-    const tip = (await lab.sdk.runs.get(id)).checkpointId;
-    const diffResponse = await page.request.get(
-      lab.address +
-        `/api/continuum/v1/checkpoints/${initial!.checkpointId}/compare?otherCheckpointId=${tip}`,
-    );
-    expect(diffResponse.ok()).toBe(true);
-    expect(await diffResponse.json()).toMatchObject({
-      changes: [{ path: "calculator.mjs", change: "modified" }],
-    });
+    const tip = (await lab.sdk.runs.get(id)).checkpointId!;
     const checkpoint = checkpoints.getByRole("combobox", {
       name: "Checkpoint",
       exact: true,
     });
     await expect(checkpoint).toBeVisible();
     await checkpoint.selectOption(initial!.checkpointId);
-    await checkpoints
-      .getByRole("button", { name: "calculator.mjs", exact: true })
-      .click();
+    const filter = checkpoints.getByRole("searchbox", { name: "Filter paths" });
+    await filter.fill("unknown-file");
+    await expect(checkpoints.getByText("No matching paths.")).toBeVisible();
+    await filter.fill(" CALCULATOR.MJS ");
+    await expect(
+      checkpoints.getByRole("button", { name: "calculator.test.mjs" }),
+    ).toHaveCount(0);
+    const file = checkpoints.getByRole("button", {
+      name: "calculator.mjs",
+      exact: true,
+    });
+    await filter.press("Tab");
+    await expect(file).toBeFocused();
+    await file.press("Enter");
     await expect(checkpoints.getByText(/return left - right/)).toBeVisible();
+    const preview = await lab.sdk.checkpoints.file(
+      initial!.checkpointId,
+      "calculator.mjs",
+    );
+    if (preview.type !== "file")
+      throw new Error("Calculator source is missing.");
+    await expect(
+      checkpoints.getByText(preview.sizeBytes + " bytes", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      checkpoints.getByText(preview.digest, { exact: true }),
+    ).toBeVisible();
+    await filter.fill("");
+    await expect(
+      checkpoints.getByRole("button", { name: "calculator.test.mjs" }),
+    ).toBeVisible();
+
+    const compareButton = checkpoints.getByRole("button", {
+      name: "Compare checkpoints",
+    });
+    const target = checkpoints.getByLabel("Compare with checkpoint");
+    const compareSnapshots = checkpoints.getByRole("button", {
+      name: "Compare snapshots",
+    });
+    const historical = checkpoints.getByRole("region", {
+      name: "Checkpoint diff",
+    });
+    await compareButton.click();
+    await target.selectOption(tip);
+    await compareSnapshots.click();
+    await expect(historical.locator('[data-change="added"]')).toContainText(
+      "return left + right",
+    );
+    await expect(historical.locator('[data-change="removed"]')).toContainText(
+      "return left - right",
+    );
+    await target.selectOption(initial!.checkpointId);
+    await compareSnapshots.click();
+    await expect(historical).toContainText(
+      "No workspace differences at these boundaries.",
+    );
+
+    await checkpoint.selectOption(tip);
+    await expect(checkpoints.getByText(/return left - right/)).toHaveCount(0);
+    await compareButton.click();
+    await target.selectOption(initial!.checkpointId);
+    await compareSnapshots.click();
+    await expect(historical.locator('[data-change="added"]')).toContainText(
+      "return left - right",
+    );
+    await expect(historical.locator('[data-change="removed"]')).toContainText(
+      "return left + right",
+    );
+    await checkpoint.selectOption(initial!.checkpointId);
     await checkpoints.getByRole("button", { name: "Read-only replay" }).click();
     await expect(
       checkpoints.getByText(/Read-only replay.*0 committed steps/),
@@ -254,6 +311,27 @@ test("creates, reconnects, controls, inspects, recovers, forks, and compares a s
         .locator('button[aria-current="true"]')
         .getByText("SUCCEEDED", { exact: true }),
     ).toBeVisible();
+    const childHistory = await lab.sdk.runs.eventPage(child!);
+    await page
+      .getByRole("button", { name: "Checkpoints", exact: true })
+      .click();
+    await compareButton.click();
+    await target.selectOption("manual");
+    const comparisonId = checkpoints.getByLabel("Comparison checkpoint ID");
+    await comparisonId.fill("invalid-id");
+    await compareSnapshots.click();
+    await expect(checkpoints.getByRole("alert")).toBeVisible();
+    await comparisonId.fill(tip);
+    await compareSnapshots.click();
+    await expect(
+      historical.getByText(initial!.checkpointId, { exact: true }),
+    ).toBeVisible();
+    await expect(historical.locator('[data-change="added"]')).toContainText(
+      "return left + right",
+    );
+    expect((await lab.sdk.runs.eventPage(child!)).cursor).toBe(
+      childHistory.cursor,
+    );
     await page.getByRole("button", { name: "Branches", exact: true }).click();
     const branches = page.getByRole("region", {
       name: "Branches and comparison",

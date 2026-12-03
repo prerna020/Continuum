@@ -128,11 +128,23 @@ Invoke-RestMethod "$continuumBase/runs/$($leftBranch.runId)/compare?otherRunId=$
 
 For historical inspection, read `GET /v1/runs/{runId}/replay?checkpointId={checkpointId}`. You can page events with `after` and `limit`. The checkpoint endpoints `GET /v1/checkpoints/{checkpointId}/files` and `/file?path=calculator.mjs` return metadata and bounded text previews. See [ADR 0006](docs/adr/0006-checkpoint-forks.md) for state inheritance and comparison limits.
 
+To compare saved boundaries, call `client.checkpoints.compare(leftCheckpointId, rightCheckpointId)` or query `GET /v1/checkpoints/{left}/compare?otherCheckpointId={right}`. The response gives the common ancestor and changes from the left snapshot to the right. The selected checkpoint IDs keep the comparison stable as the runs advance.
+
+After your forks finish, evaluate the candidates against their shared baseline. This uses the variables from the PowerShell example above.
+
+```powershell
+pnpm evaluate:branches $initialId $leftBranch.runId $rightBranch.runId
+```
+
+The JSON report ranks successful forks with a passing test recorded for the candidate's final workspace. Fewer changed paths rank first, with run ID used for ties. The command accepts up to ten candidates and reports why each ineligible run was excluded. It returns a null recommendation if none qualify. See [ADR 0009](docs/adr/0009-checkpoint-comparison-and-evaluation.md).
+
 ## Use the debugger
 
 Open the local debugger and choose **New run**. **Broken calculator** with **Scripted** uses the pinned Docker sandbox and requires no model key. Use **Text analysis** to try the controls without a sandbox. The live timeline streams committed events, and its inspector shows the selected event, model observations, tool results, and logs.
 
-Choose an earlier checkpoint under **Checkpoints** to inspect its files or load read-only replay. **Fork checkpoint** starts a new run from that boundary. To demonstrate two passing implementations, let a scripted parent finish, fork its initial checkpoint with the instruction `Use negated subtraction.`, and then select **Branches** and **Compare**.
+Choose an earlier boundary under **Checkpoints** to browse its files or load read-only replay. **Filter paths** searches the snapshot, and selecting a file shows its size, SHA-256, and text when available. Open **Compare checkpoints** to diff from the selected checkpoint to another saved boundary. Pick a checkpoint from the run or enter the **Checkpoint ID** copied from a related run. The result shows the common ancestor and the direction of the diff.
+
+**Fork checkpoint** starts a new run from the selected boundary. To demonstrate two passing implementations, let a scripted parent finish, fork its initial checkpoint with the instruction `Use negated subtraction.`, and then select **Branches** and **Compare**.
 
 Use **Unsafe mock effect** with the mock service running to see the run block on an uncertain response. The debugger asks for an audit note and verifies the operator's decision against the mock ledger.
 

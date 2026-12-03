@@ -16,51 +16,54 @@ import { Empty, Json, Problem, Status, Usage, Value } from "./presentation";
 
 function FileTree({
   entries,
+  filter,
   path,
   select,
-  parent = "",
 }: {
   entries: Entry[];
+  filter: string;
   path: string;
   select: (path: string) => void;
-  parent?: string;
 }) {
+  const byDirectory = new Map<string, Entry[]>();
+  for (const entry of entries) {
+    const parent = entry.path.slice(0, entry.path.lastIndexOf("/") + 1);
+    const siblings = byDirectory.get(parent);
+    if (siblings) siblings.push(entry);
+    else byDirectory.set(parent, [entry]);
+  }
+
+  const query = filter.trim().toLowerCase();
+  function list(parent: string): React.ReactNode {
+    const items = (byDirectory.get(parent) ?? []).flatMap((entry) => {
+      const label = entry.path.slice(parent.length);
+      const children = entry.type === "directory" && list(entry.path + "/");
+      if (!children && !entry.path.toLowerCase().includes(query)) return [];
+      return (
+        <li key={entry.path}>
+          {entry.type === "directory" ? (
+            <details key={query} open>
+              <summary>{label}/</summary>
+              {children}
+            </details>
+          ) : (
+            <button
+              type="button"
+              title={entry.path}
+              aria-pressed={entry.path === path}
+              onClick={() => select(entry.path)}
+            >
+              {label}
+            </button>
+          )}
+        </li>
+      );
+    });
+    return items.length ? <ul className="file-tree">{items}</ul> : null;
+  }
+
   return (
-    <ul className="file-tree">
-      {entries
-        .filter(
-          (entry) =>
-            entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) ===
-            parent,
-        )
-        .map((entry) => {
-          const label = entry.path.split("/").at(-1);
-          return (
-            <li key={entry.path}>
-              {entry.type === "directory" ? (
-                <details open>
-                  <summary>{label}/</summary>
-                  <FileTree
-                    entries={entries}
-                    path={path}
-                    select={select}
-                    parent={entry.path}
-                  />
-                </details>
-              ) : (
-                <button
-                  type="button"
-                  title={entry.path}
-                  aria-pressed={entry.path === path}
-                  onClick={() => select(entry.path)}
-                >
-                  {label}
-                </button>
-              )}
-            </li>
-          );
-        })}
-    </ul>
+    list("") ?? <Empty>{query ? "No matching paths." : "No files."}</Empty>
   );
 }
 
@@ -77,12 +80,21 @@ function Preview({ id, path }: { id: string; path: string }) {
       </h3>
       <Problem message={error} />
       {!data && !error && <Empty>Loading file…</Empty>}
-      {data &&
+      {data?.type === "file" && (
+        <dl className="values compact">
+          <Value label="Size">{data.sizeBytes} bytes</Value>
+          <Value label="File SHA-256">
+            <code>{data.digest}</code>
+          </Value>
+        </dl>
+      )}
+      {data?.type === "file" &&
         (data.text === null ? (
-          <>
-            <p>Preview unavailable ({data.reason}).</p>
-            <Json value={data} />
-          </>
+          <Empty>
+            {data.reason === "binary"
+              ? "Binary file preview unavailable."
+              : "File exceeds the text preview limit."}
+          </Empty>
         ) : (
           <pre className="code file-content">{data.text}</pre>
         ))}
@@ -93,11 +105,13 @@ function Preview({ id, path }: { id: string; path: string }) {
 function CheckpointView({
   runId,
   checkpoint,
+  checkpoints,
   openRun,
   pin,
 }: {
   runId: string;
   checkpoint: Checkpoint;
+  checkpoints: Checkpoint[];
   openRun: (id: string) => void;
   pin: () => void;
 }) {
@@ -105,7 +119,9 @@ function CheckpointView({
   const { data, error } = useResource(id, (signal) =>
     client.checkpoints.files(id, { signal }),
   );
+  const [filter, setFilter] = useState("");
   const [path, setPath] = useState("");
+  const [comparing, setComparing] = useState(false);
   const [replay, setReplay] = useState<Replay | null>(null);
   const [busy, setBusy] = useState("");
   const [problem, setProblem] = useState("");
@@ -162,6 +178,9 @@ function CheckpointView({
   return (
     <div className="stack">
       <dl className="values">
+        <Value label="Checkpoint ID">
+          <code>{id}</code>
+        </Value>
         <Value label="SHA-256">
           <code>{checkpoint.digest}</code>
         </Value>
@@ -170,6 +189,15 @@ function CheckpointView({
       <div className="actions">
         <Button disabled={!!busy} onClick={() => void readReplay()}>
           {busy === "replay" ? "Loading replay…" : "Read-only replay"}
+        </Button>
+        <Button
+          aria-expanded={comparing}
+          onClick={() => {
+            pin();
+            setComparing(!comparing);
+          }}
+        >
+          Compare checkpoints
         </Button>
         <Button
           onClick={() => {
@@ -181,6 +209,7 @@ function CheckpointView({
           Fork checkpoint
         </Button>
       </div>
+      {comparing && <CheckpointDiff source={id} checkpoints={checkpoints} />}
       {forking && (
         <form className="stack inline-form" onSubmit={fork}>
           <label>
@@ -211,23 +240,47 @@ function CheckpointView({
         </details>
       )}
       <div className="files">
-        <nav aria-label="Checkpoint files">
+        <nav className="stack" aria-label="Checkpoint files">
           <h3>Files</h3>
           {!data && !error && <Empty>Loading manifest…</Empty>}
           {data && (
-            <FileTree
-              entries={data.items}
-              path={path}
-              select={(file) => {
-                pin();
-                setPath(file);
-              }}
-            />
+            <>
+              <label>
+                Filter paths
+                <input
+                  type="search"
+                  value={filter}
+                  onChange={(event) => {
+                    pin();
+                    setFilter(event.target.value);
+                  }}
+                />
+              </label>
+              <FileTree
+                entries={data.items}
+                filter={filter}
+                path={path}
+                select={(file) => {
+                  pin();
+                  setPath(file);
+                }}
+              />
+            </>
           )}
         </nav>
         <Preview id={id} path={path} />
       </div>
     </div>
+  );
+}
+
+function checkpointLabel(checkpoint: Checkpoint) {
+  return (
+    (checkpoint.stepIndex < 0
+      ? "Initial checkpoint"
+      : "Step " + checkpoint.stepIndex) +
+    " · " +
+    shortId(checkpoint.digest)
   );
 }
 
@@ -272,10 +325,7 @@ export function Checkpoints({
                   key={checkpoint.checkpointId}
                   value={checkpoint.checkpointId}
                 >
-                  {checkpoint.stepIndex < 0
-                    ? "Initial checkpoint"
-                    : "Step " + checkpoint.stepIndex}{" "}
-                  · {shortId(checkpoint.digest)}
+                  {checkpointLabel(checkpoint)}
                 </option>
               ))}
             </select>
@@ -284,16 +334,95 @@ export function Checkpoints({
         {!!checkpoints?.length && !current && (
           <Empty>Loading current boundary…</Empty>
         )}
-        {current && (
+        {current && checkpoints && (
           <CheckpointView
             key={current.checkpointId}
             runId={run.runId}
             checkpoint={current}
+            checkpoints={checkpoints}
             openRun={openRun}
             pin={() => setChosen(current.checkpointId)}
           />
         )}
       </div>
+    </section>
+  );
+}
+
+function CheckpointDiff({
+  source,
+  checkpoints,
+}: {
+  source: string;
+  checkpoints: Checkpoint[];
+}) {
+  const [target, setTarget] = useState("");
+  const [comparison, setComparison] = useState("");
+  const [revision, setRevision] = useState(0);
+  const { data, error } = useResource(
+    comparison,
+    (signal) => client.checkpoints.compare(source, comparison, { signal }),
+    revision,
+  );
+
+  return (
+    <section className="stack inline-form" aria-label="Checkpoint comparison">
+      <form
+        className="stack"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const id = new FormData(event.currentTarget).get("checkpointId");
+          setComparison(target === "manual" ? String(id ?? "") : target);
+          setRevision((value) => value + 1);
+        }}
+      >
+        <label>
+          Compare with checkpoint
+          <select
+            value={target}
+            required
+            onChange={(event) => setTarget(event.target.value)}
+          >
+            <option value="">Select a saved checkpoint</option>
+            {checkpoints.map((checkpoint) => (
+              <option
+                key={checkpoint.checkpointId}
+                value={checkpoint.checkpointId}
+              >
+                {checkpointLabel(checkpoint)}
+              </option>
+            ))}
+            <option value="manual">Enter a checkpoint ID</option>
+          </select>
+        </label>
+        {target === "manual" && (
+          <label>
+            Comparison checkpoint ID
+            <input name="checkpointId" required pattern="\S+" maxLength={36} />
+          </label>
+        )}
+        <Button type="submit">Compare snapshots</Button>
+      </form>
+      <Problem message={error} />
+      {comparison && !data && !error && (
+        <Empty>Comparing saved snapshots…</Empty>
+      )}
+      {data && (
+        <section className="stack" aria-label="Checkpoint diff">
+          <dl className="values">
+            <Value label="From checkpoint">
+              <code>{data.left.checkpointId}</code>
+            </Value>
+            <Value label="To checkpoint">
+              <code>{data.right.checkpointId}</code>
+            </Value>
+            <Value label="Common ancestor">
+              <code>{data.base.checkpointId}</code>
+            </Value>
+          </dl>
+          <Diffs changes={data.changes} />
+        </section>
+      )}
     </section>
   );
 }
