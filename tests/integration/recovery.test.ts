@@ -20,8 +20,10 @@ import {
   appendFile,
   mkdir,
   mkdtemp,
+  readFile,
   readdir,
   rm,
+  rmdir,
   unlink,
   utimes,
   writeFile,
@@ -178,6 +180,82 @@ it("verifies shared references and reports aged orphans without changing Postgre
   ]);
 }, 10000);
 
+it("verifies a real backup offline and rejects incomplete or altered bundles", async () => {
+  const root = join(scratch, "verify-source");
+  const { artifact } = await workspace(root, false);
+  const bundle = join(scratch, "verify-bundle");
+  const manifestPath = join(bundle, "manifest.json");
+  const archive = join(bundle, "database.dump");
+  const store = artifactStore(join(bundle, "artifacts"));
+  const snapshotPath = join(store.directory, artifact.digest);
+  const manifest = await createBackup(databaseUrl(sourceName), root, bundle);
+  const verify = async () => {
+    const { stdout } = await exec(
+      process.execPath,
+      ["--env-file-if-exists=.env", cli, "verify", bundle],
+      {
+        cwd: scratch,
+        env: {
+          ...process.env,
+          DATABASE_URL: "",
+          DOCKER_HOST: "tcp://127.0.0.1:1",
+        },
+      },
+    );
+    return JSON.parse(stdout) as unknown;
+  };
+  const verifyFailsWith = (message: string) =>
+    expect(verify()).rejects.toMatchObject({
+      stderr: expect.stringContaining(message),
+    });
+  const originalManifest = await readFile(manifestPath);
+  const originalSnapshot = await readFile(snapshotPath);
+  const originalArchive = await readFile(archive);
+  expect(manifest.version).toBe(2);
+  await expect(verify()).resolves.toEqual(manifest);
+  expect(await readFile(manifestPath)).toEqual(originalManifest);
+  expect(await readFile(snapshotPath)).toEqual(originalSnapshot);
+  expect(await readFile(archive)).toEqual(originalArchive);
+
+  const legacy = {
+    version: 1,
+    databaseSha256: manifest.databaseSha256,
+    artifactCount: 1,
+  };
+  await writeFile(manifestPath, JSON.stringify(legacy));
+  await expect(verify()).resolves.toEqual(legacy);
+  await unlink(manifestPath);
+  await verifyFailsWith("manifest is missing");
+  await writeFile(manifestPath, "{");
+  await verifyFailsWith("manifest is not valid JSON");
+  await writeFile(manifestPath, originalManifest);
+
+  await unlink(snapshotPath);
+  await verifyFailsWith("artifact count");
+  await mkdir(snapshotPath);
+  await verifyFailsWith("non-regular backup snapshot");
+  await rmdir(snapshotPath);
+  const substitute = await store.stage(
+    makeSnapshot([fileEntry("other", Buffer.from("valid but unrelated"))]),
+  );
+  await verifyFailsWith("inventory checksum");
+  await unlink(join(store.directory, substitute.digest));
+  await writeFile(snapshotPath, Buffer.alloc(artifact.sizeBytes));
+  await verifyFailsWith("missing or corrupt");
+  await expect(
+    restoreBackup(
+      "postgresql://127.0.0.1:1/unreachable",
+      bundle,
+      databaseName(),
+      join(scratch, "preflight"),
+    ),
+  ).rejects.toThrow("missing or corrupt");
+  expect(await pathInfo(join(scratch, "preflight"))).toBeNull();
+  await writeFile(snapshotPath, originalSnapshot);
+  await appendFile(archive, "corrupt");
+  await verifyFailsWith("archive checksum");
+}, 20000);
+
 it("restores a consistent database and verified snapshots, then continues a queued run", async () => {
   const root = join(scratch, "roundtrip");
   const { store, artifact, parent, child } = await workspace(root);
@@ -235,7 +313,7 @@ it("restores a consistent database and verified snapshots, then continues a queu
     holder.release();
     await backup;
   }
-  expect(await backup).toMatchObject({ artifactCount: 1, version: 1 });
+  expect(await backup).toMatchObject({ artifactCount: 1, version: 2 });
   expect(await readdir(join(bundle, "artifacts"))).toEqual([artifact.digest]);
 
   const restoredName = databaseName();

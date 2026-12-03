@@ -3,7 +3,7 @@ import { createDatabase, getDatabaseUrl, isDatabaseReady } from "@continuum/db";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -29,7 +29,9 @@ const compose = [
 const identifier = /^[a-z_][a-z0-9_]{0,62}$/;
 const dumpFile = "database.dump";
 const manifestFile = "manifest.json";
-type Manifest = { version: 1; databaseSha256: string; artifactCount: number };
+type Manifest = { databaseSha256: string; artifactCount: number } & (
+  { version: 1 } | { version: 2; artifactsSha256: string }
+);
 
 function localDatabase(url: string) {
   const address = new URL(getDatabaseUrl(url));
@@ -135,6 +137,12 @@ async function fileDigest(path: string) {
   return digest.digest("hex");
 }
 
+function digestInventory(digests: string[]) {
+  return createHash("sha256")
+    .update(digests.toSorted().join("\n"))
+    .digest("hex");
+}
+
 async function newDirectory(path: string) {
   await mkdir(dirname(resolve(path)), { recursive: true, mode: 0o700 });
   await mkdir(path, { mode: 0o700 });
@@ -194,9 +202,10 @@ export async function createBackup(
       await client.query("COMMIT");
       await copySnapshots(root, join(output, "artifacts"), artifacts);
       const manifest: Manifest = {
-        version: 1,
+        version: 2,
         databaseSha256: await fileDigest(archive),
         artifactCount: artifacts.length,
+        artifactsSha256: digestInventory(artifacts.map(({ digest }) => digest)),
       };
       await writeFile(
         join(output, manifestFile),
@@ -217,18 +226,61 @@ async function readManifest(bundle: string) {
   const info = await pathInfo(path);
   if (!info?.isFile() || info.size > 4096)
     throw new Error("Backup manifest is missing or invalid.");
-  const manifest = JSON.parse(
-    await readFile(path, "utf8"),
-  ) as Partial<Manifest> | null;
+  const json = await readFile(path, "utf8");
+  let manifest: Manifest | null;
+  try {
+    manifest = JSON.parse(json) as Manifest | null;
+  } catch {
+    throw new Error("Backup manifest is not valid JSON.");
+  }
   if (
     !manifest ||
-    manifest.version !== 1 ||
+    (manifest.version !== 1 && manifest.version !== 2) ||
     !isDigest(manifest.databaseSha256) ||
-    typeof manifest.artifactCount !== "number" ||
     !Number.isSafeInteger(manifest.artifactCount) ||
-    manifest.artifactCount < 0
+    manifest.artifactCount < 0 ||
+    (manifest.version === 2 && !isDigest(manifest.artifactsSha256))
   )
     throw new Error("Backup manifest is invalid.");
+  const { version, databaseSha256, artifactCount } = manifest;
+  return version === 2
+    ? {
+        version,
+        databaseSha256,
+        artifactCount,
+        artifactsSha256: manifest.artifactsSha256,
+      }
+    : { version, databaseSha256, artifactCount };
+}
+
+async function verifyBackup(bundle: string) {
+  const manifest = await readManifest(bundle);
+  if ((await fileDigest(join(bundle, dumpFile))) !== manifest.databaseSha256)
+    throw new Error("Backup database archive checksum does not match.");
+
+  const store = artifactStore(join(bundle, "artifacts"));
+  if (!(await pathInfo(store.directory))?.isDirectory())
+    throw new Error("Backup artifact directory is missing or invalid.");
+  const digests = (await readdir(store.directory)).filter(isDigest);
+  if (digests.length !== manifest.artifactCount)
+    throw new Error("Backup artifact count does not match the manifest.");
+  if (
+    manifest.version === 2 &&
+    digestInventory(digests) !== manifest.artifactsSha256
+  )
+    throw new Error("Backup artifact inventory checksum does not match.");
+  for (const digest of digests) {
+    const info = await pathInfo(join(store.directory, digest));
+    if (!info?.isFile())
+      throw new Error("Missing or non-regular backup snapshot " + digest);
+    try {
+      await store.load({ digest, sizeBytes: info.size });
+    } catch (cause) {
+      throw new Error("Backup snapshot is missing or corrupt: " + digest, {
+        cause,
+      });
+    }
+  }
   return manifest;
 }
 
@@ -243,10 +295,8 @@ export async function restoreBackup(
   const address = localDatabase(url);
   if (await pathInfo(output))
     throw new Error("Restore artifact directory already exists.");
-  const manifest = await readManifest(bundle);
+  const manifest = await verifyBackup(bundle);
   const archive = join(bundle, dumpFile);
-  if ((await fileDigest(archive)) !== manifest.databaseSha256)
-    throw new Error("Backup database archive checksum does not match.");
   address.pathname = "/postgres";
   const { pool } = createDatabase(address.toString());
   let created = false;
@@ -295,10 +345,14 @@ export async function restoreBackup(
 }
 
 async function main([action, ...args]: string[]) {
-  const url = getDatabaseUrl(process.env.DATABASE_URL);
+  if (action === "verify" && args.length === 1 && args[0]) {
+    console.log(JSON.stringify(await verifyBackup(args[0]), null, 2));
+    return;
+  }
+
   const root = process.env.ARTIFACT_ROOT;
   if (action === "inspect" && args.length <= 1) {
-    const { pool } = createDatabase(url);
+    const { pool } = createDatabase(getDatabaseUrl(process.env.DATABASE_URL));
     try {
       const report = await inspectArtifacts(
         pool,
@@ -311,6 +365,7 @@ async function main([action, ...args]: string[]) {
       await pool.end();
     }
   } else if (action === "backup" && args.length === 1 && args[0]) {
+    const url = getDatabaseUrl(process.env.DATABASE_URL);
     if (
       process.env.MOCK_EFFECT_DATABASE_URL &&
       new URL(process.env.MOCK_EFFECT_DATABASE_URL).href !== new URL(url).href
@@ -330,14 +385,19 @@ async function main([action, ...args]: string[]) {
   ) {
     console.log(
       JSON.stringify(
-        await restoreBackup(url, args[0], args[1], args[2]),
+        await restoreBackup(
+          getDatabaseUrl(process.env.DATABASE_URL),
+          args[0],
+          args[1],
+          args[2],
+        ),
         null,
         2,
       ),
     );
   } else {
     throw new Error(
-      "Usage: pnpm recovery inspect [minHours] | backup <new-dir> | restore <bundle> <new-db> <new-artifacts-dir>",
+      "Usage: pnpm recovery inspect [minHours] | backup <new-dir> | verify <bundle> | restore <bundle> <new-db> <new-artifacts-dir>",
     );
   }
 }
