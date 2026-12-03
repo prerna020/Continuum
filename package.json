@@ -14,6 +14,7 @@
     "demo:agent": "node --env-file=.env examples/coding-agent/run.ts",
     "demo:recovery": "node --env-file=.env examples/coding-agent/recover.ts",
     "benchmark": "node --env-file=.env scripts/benchmark.ts",
+    "recovery": "node --env-file=.env scripts/recovery.ts",
     "sandbox:build": "docker build --target production -f infra/sandbox/Dockerfile -t continuum-sandbox:phase2 .",
     "sandbox:build:fault": "docker build --target fault-fixture -f infra/sandbox/Dockerfile -t continuum-sandbox:phase2-fault .",
     "dev:web": "node --env-file-if-exists=.env apps/web/node_modules/next/dist/bin/next dev apps/web --hostname 127.0.0.1",

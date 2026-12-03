@@ -227,12 +227,31 @@ Remove-Item Env:CONTINUUM_DEMO_EVIDENCE
 
 Playwright writes videos and screenshots to the ignored `.continuum/demo` directory. The lab uses only the built-in scripted fixtures and local mock ledger. The release checks target loopback, a single owner, and trusted fixture code.
 
+## Inspect and back up local state
+
+With Compose PostgreSQL running, use the existing `.env` to select the database and artifact directory.
+
+```sh
+pnpm recovery inspect
+pnpm recovery inspect 72
+pnpm recovery backup .continuum/backups/first
+pnpm recovery restore .continuum/backups/first continuum_restored .continuum/restored-artifacts
+```
+
+The inventory verifies blobs referenced by checkpoints and reports unreferenced regular files older than 24 hours by default. A failed referenced integrity check returns a nonzero exit code. Aged candidates are for planning while runs may still be staging artifacts.
+
+Keep bundles private. They contain run data and file contents. Backup and restore use the PostgreSQL tools inside the local Compose container. Use the local Compose role with permission to read the cluster identity and create a database. If the mock service is enabled, leave `MOCK_EFFECT_DATABASE_URL` unset or set it to the same database URL as the runtime.
+
+Use fresh bundle, database, and artifact destinations. A complete backup contains `manifest.json`, `database.dump`, and `artifacts/`. If a command fails, its new output directory can contain partial files. Use the manifest and the command's exit status to identify a completed backup.
+
+After a successful restore, review the restored state before setting `DATABASE_URL` and `ARTIFACT_ROOT` to the new targets. Point the mock ledger to that database too. Retain the sandbox images referenced by saved checkpoints before resuming workspace runs. See the [local recovery ADR](docs/adr/0008-local-recovery-tools.md).
+
 ## Stop and reset
 
 Stop the worker, mock effect service, web, and API processes with Ctrl+C. A worker that stops with a lease leaves it eligible for recovery after expiry. Run `docker compose --env-file .env -f infra/compose.yaml down` to stop PostgreSQL and retain its data volume.
 
 A reset permanently deletes the local PostgreSQL volume. Back up any needed data and explicitly confirm that you intend to delete it before running `docker compose --env-file .env -f infra/compose.yaml down --volumes`. Start PostgreSQL and apply migrations again to initialize a fresh database.
 
-Back up PostgreSQL and the artifact directory together with workers stopped. Retain the pinned images referenced by active checkpoints. During an application rollback, leave the additive migrations in place and quiesce agent and effect runs before starting an older worker.
+Use the recovery commands to back up PostgreSQL and its referenced artifacts together. During an application rollback, leave the additive migrations in place and quiesce agent and effect runs before starting an older worker.
 
 See the [project specification](project_specs.md), [as-built architecture](docs/architecture.md), and [implementation progress](docs/PROGRESS.md).
