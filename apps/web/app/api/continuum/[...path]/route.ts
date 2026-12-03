@@ -12,7 +12,7 @@ const rules = {
       run +
       "(?:/(?:events|stream|checkpoints|replay|compare))?|v1/checkpoints/" +
       uuid +
-      "/(?:files|file))$",
+      "/(?:files|file|compare))$",
     "i",
   ),
   POST: new RegExp(

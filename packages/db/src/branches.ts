@@ -34,7 +34,7 @@ async function requiredCheckpoint(
 }
 
 export async function ownedCheckpoint(
-  db: Database,
+  db: Database | Transaction,
   ownerId: string,
   checkpointId: string,
 ) {
@@ -46,6 +46,56 @@ export async function ownedCheckpoint(
   ).rows[0];
   if (!row) throw new RunError(404, "NOT_FOUND", "Checkpoint not found.");
   return requiredCheckpoint(db, row.run_id, checkpointId);
+}
+
+async function commonCheckpoint(
+  tx: Transaction,
+  leftId: string,
+  rightId: string,
+) {
+  const base = (
+    await tx.execute<{ id: string; run_id: string }>(sql`
+      WITH RECURSIVE chain(side, id, run_id, parent_id, depth) AS (
+        SELECT root.side, c.id, c.run_id, c.parent_checkpoint_id, 0
+        FROM (VALUES ('left', ${leftId}::uuid), ('right', ${rightId}::uuid)) AS root(side, id)
+        JOIN continuum.checkpoints c ON c.id = root.id
+        UNION ALL
+        SELECT prev.side, c.id, c.run_id, c.parent_checkpoint_id, prev.depth + 1
+        FROM chain prev JOIN continuum.runs r ON r.id = prev.run_id
+        JOIN continuum.checkpoints c ON c.id = COALESCE(prev.parent_id, r.fork_checkpoint_id)
+        WHERE prev.depth < 4096
+      )
+      SELECT l.id, l.run_id FROM chain l JOIN chain r ON l.id = r.id
+      WHERE l.side = 'left' AND r.side = 'right' ORDER BY l.depth LIMIT 1
+    `)
+  ).rows[0];
+  if (!base)
+    throw new RunError(
+      409,
+      "NO_COMMON_BASE",
+      "No common checkpoint within the supported lineage depth.",
+    );
+  return requiredCheckpoint(tx, base.run_id, base.id);
+}
+
+export function compareCheckpoints(
+  db: Database,
+  ownerId: string,
+  leftId: string,
+  rightId: string,
+) {
+  return db.transaction(async (tx) => {
+    const left = await ownedCheckpoint(tx, ownerId, leftId);
+    if (left.checkpointId === rightId.toLowerCase())
+      return { base: left, left, right: left };
+    const right = await ownedCheckpoint(tx, ownerId, rightId);
+    const base = await commonCheckpoint(
+      tx,
+      left.checkpointId,
+      right.checkpointId,
+    );
+    return { base, left, right };
+  }, readOnly);
 }
 
 function forkState(
@@ -286,30 +336,11 @@ export function compareInputs(
         "Choose two runs with a shared workspace checkpoint.",
       );
     }
-    const base = (
-      await tx.execute<{ id: string; run_id: string }>(sql`
-      WITH RECURSIVE chain(side, id, run_id, parent_id, depth) AS (
-        SELECT root.side, c.id, c.run_id, c.parent_checkpoint_id, 0
-        FROM (VALUES ('left', ${left.current_checkpoint_id}::uuid), ('right', ${right.current_checkpoint_id}::uuid)) AS root(side, id)
-        JOIN continuum.checkpoints c ON c.id = root.id
-        UNION ALL
-        SELECT prev.side, c.id, c.run_id, c.parent_checkpoint_id, prev.depth + 1
-        FROM chain prev JOIN continuum.runs r ON r.id = prev.run_id
-        JOIN continuum.checkpoints c ON c.id = COALESCE(prev.parent_id, r.fork_checkpoint_id)
-        WHERE prev.depth < 4096
-      )
-      SELECT l.id, l.run_id FROM chain l JOIN chain r ON l.id = r.id
-      WHERE l.side = 'left' AND r.side = 'right' ORDER BY l.depth LIMIT 1
-    `)
-    ).rows[0];
-    if (!base)
-      throw new RunError(
-        409,
-        "NO_COMMON_BASE",
-        "The runs have no shared checkpoint within the supported lineage depth.",
-      );
-
-    const baseCheckpoint = await requiredCheckpoint(tx, base.run_id, base.id);
+    const base = await commonCheckpoint(
+      tx,
+      left.current_checkpoint_id,
+      right.current_checkpoint_id,
+    );
     const describe = async (row: typeof left, checkpointId: string) => {
       const run = await runDetails(tx, row);
       const duration = (
@@ -349,7 +380,7 @@ export function compareInputs(
       };
     };
     return {
-      base: baseCheckpoint,
+      base,
       left: await describe(left, left.current_checkpoint_id),
       right: await describe(right, right.current_checkpoint_id),
     };

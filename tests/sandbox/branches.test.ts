@@ -7,7 +7,8 @@ import {
   ownedCheckpoint,
   replayRun,
 } from "@continuum/db/branches";
-import { execFileSync, fork, spawn } from "node:child_process";
+import { ContinuumClient } from "@continuum/sdk";
+import { execFile, execFileSync, fork, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -15,6 +16,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   afterAll,
   afterEach,
@@ -25,6 +27,7 @@ import {
   vi,
 } from "vitest";
 import { buildApp } from "../../apps/api/src/app.ts";
+import { evaluateBranches } from "../../scripts/evaluate-branches.ts";
 
 const adminUrl = getDatabaseUrl(process.env.DATABASE_URL);
 const name = "branches_test_" + randomUUID().replaceAll("-", "");
@@ -35,6 +38,7 @@ const admin = createDatabase(adminUrl);
 const { db, pool } = createDatabase(databaseUrl);
 const rootDir = new URL("../../", import.meta.url);
 const token = randomBytes(32).toString("hex");
+const exec = promisify(execFile);
 const headers = { authorization: "Bearer " + token };
 const workers: ChildProcess[] = [];
 let root: string;
@@ -250,6 +254,15 @@ it("forks a running parent's historical pending batch, executes independent bran
     },
   });
 
+  const baseUrl = await api.listen({ host: "127.0.0.1", port: 0 });
+  const client = new ContinuumClient({ baseUrl, token });
+  expect(
+    await evaluateBranches(client, source.checkpointId, [left.runId]),
+  ).toMatchObject({
+    recommendedRunId: null,
+    excluded: [{ runId: left.runId, reason: "RUN_NOT_SUCCEEDED" }],
+  });
+
   workers.push(
     spawn(
       process.execPath,
@@ -333,6 +346,73 @@ it("forks a running parent's historical pending batch, executes independent bran
       "SELECT (SELECT count(*) FROM continuum.jobs) AS jobs, (SELECT count(*) FROM continuum.attempts) AS attempts, (SELECT count(*) FROM continuum.events) AS events",
     );
   const beforeReplay = (await counts()).rows;
+  const forward = await client.checkpoints.compare(
+    left.checkpointId,
+    leftFinal.checkpointId,
+  );
+  expect(forward).toMatchObject({
+    base: { checkpointId: left.checkpointId },
+    left: { checkpointId: left.checkpointId, digest: source.digest },
+    right: { checkpointId: leftFinal.checkpointId },
+    changes: [
+      {
+        path: "calculator.mjs",
+        lines: expect.arrayContaining([
+          { kind: "removed", text: expect.stringContaining("left - right") },
+          { kind: "added", text: expect.stringContaining("left + right") },
+        ]),
+      },
+    ],
+  });
+  const reverse = await client.checkpoints.compare(
+    leftFinal.checkpointId,
+    left.checkpointId,
+  );
+  expect(reverse.changes[0]?.lines).toContainEqual({
+    kind: "added",
+    text: expect.stringContaining("left - right"),
+  });
+  expect(
+    await client.checkpoints.compare(source.checkpointId, right.checkpointId),
+  ).toMatchObject({
+    base: { checkpointId: source.checkpointId },
+    changes: [],
+  });
+  expect(
+    await evaluateBranches(client, rightFinal.checkpointId, [left.runId]),
+  ).toMatchObject({
+    recommendedRunId: null,
+    excluded: [{ runId: left.runId, reason: "BASELINE_NOT_ANCESTOR" }],
+  });
+
+  const rankedIds = [left.runId, right.runId].sort();
+  const { stdout } = await exec(
+    process.execPath,
+    [
+      fileURLToPath(new URL("scripts/evaluate-branches.ts", rootDir)),
+      source.checkpointId,
+      ...rankedIds.slice().reverse(),
+      parent.runId,
+    ],
+    {
+      env: {
+        ...process.env,
+        API_AUTH_TOKEN: token,
+        API_PORT: new URL(baseUrl).port,
+      },
+    },
+  );
+  expect(JSON.parse(stdout)).toMatchObject({
+    baselineCheckpointId: source.checkpointId,
+    recommendedRunId: rankedIds[0],
+    ranked: rankedIds.map((runId) => ({
+      runId,
+      changedPaths: 1,
+      testedCheckpointId: expect.any(String),
+    })),
+    excluded: [{ runId: parent.runId, reason: "NOT_A_FORK" }],
+  });
+
   const replay = await api.inject({
     url: `/v1/runs/${parent.runId}/replay?checkpointId=${source.checkpointId}`,
     headers,
@@ -364,6 +444,12 @@ it("forks a running parent's historical pending batch, executes independent bran
     })
   ).json();
   expect(nested.base.checkpointId).toBe(source.checkpointId);
+  expect(
+    await evaluateBranches(client, source.checkpointId, [descendant.runId]),
+  ).toMatchObject({
+    recommendedRunId: null,
+    excluded: [{ runId: descendant.runId, reason: "TESTS_NOT_PASSED" }],
+  });
 }, 60000);
 
 it("enforces checkpoint ownership, scope, lineage, and artifact verification on reads and forks", async () => {
@@ -417,6 +503,36 @@ it("enforces checkpoint ownership, scope, lineage, and artifact verification on 
     items: [{ path: "calculator.mjs" }, { path: "calculator.test.mjs" }],
   });
 
+  const comparisonUrl = `/v1/checkpoints/${parent.checkpointId}/compare?otherCheckpointId=`;
+  expect(
+    (await api.inject({ url: comparisonUrl + other.checkpointId })).statusCode,
+  ).toBe(401);
+  expect(
+    (await api.inject({ url: comparisonUrl + "invalid", headers })).statusCode,
+  ).toBe(400);
+  expect(
+    (
+      await api.inject({ url: comparisonUrl + other.checkpointId, headers })
+    ).json(),
+  ).toMatchObject({ code: "NO_COMMON_BASE" });
+  const otherProject = randomUUID();
+  await pool.query(
+    "INSERT INTO continuum.projects (id, owner_id, name) VALUES ($1, $2, 'Other')",
+    [otherProject, outsider],
+  );
+  await pool.query("UPDATE continuum.runs SET project_id = $1 WHERE id = $2", [
+    otherProject,
+    other.runId,
+  ]);
+  expect(
+    (await api.inject({ url: comparisonUrl + other.checkpointId, headers }))
+      .statusCode,
+  ).toBe(404);
+  await pool.query("UPDATE continuum.runs SET project_id = $1 WHERE id = $2", [
+    localProjectId,
+    other.runId,
+  ]);
+
   await pool.query(
     `
     INSERT INTO continuum.effects (run_id, step_id, effect_key, request_hash, status, policy, fault)
@@ -441,4 +557,9 @@ it("enforces checkpoint ownership, scope, lineage, and artifact verification on 
   expect((await readSource(other.checkpointId)).json()).toMatchObject({
     code: "ARTIFACT_CORRUPT",
   });
+  expect(
+    (
+      await api.inject({ url: comparisonUrl + parent.checkpointId, headers })
+    ).json(),
+  ).toMatchObject({ code: "ARTIFACT_CORRUPT" });
 });

@@ -155,3 +155,9 @@ export type Comparison = {
   right: CompareSide;
   changes: FileChange[];
 };
+export type CheckpointComparison = {
+  base: CheckpointSummary;
+  left: CheckpointSummary;
+  right: CheckpointSummary;
+  changes: FileChange[];
+};

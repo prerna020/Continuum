@@ -205,6 +205,15 @@ test("creates, reconnects, controls, inspects, recovers, forks, and compares a s
       (item) => item.stepIndex === -1,
     );
     expect(initial).toBeDefined();
+    const tip = (await lab.sdk.runs.get(id)).checkpointId;
+    const diffResponse = await page.request.get(
+      lab.address +
+        `/api/continuum/v1/checkpoints/${initial!.checkpointId}/compare?otherCheckpointId=${tip}`,
+    );
+    expect(diffResponse.ok()).toBe(true);
+    expect(await diffResponse.json()).toMatchObject({
+      changes: [{ path: "calculator.mjs", change: "modified" }],
+    });
     const checkpoint = checkpoints.getByRole("combobox", {
       name: "Checkpoint",
       exact: true,

@@ -22,6 +22,7 @@ import type { AgentConfig } from "@continuum/contracts";
 import type { createDatabase } from "@continuum/db";
 import { reconcileEffect } from "@continuum/db/effects";
 import {
+  compareCheckpoints,
   compareInputs,
   forkRun,
   ownedCheckpoint,
@@ -289,6 +290,27 @@ export const runRoutes: FastifyPluginAsync<{
     const entry = snapshot.entries.find((item) => item.path === path);
     if (!entry) throw new RunError(404, "NOT_FOUND", "File not found.");
     return inspectFile(entry);
+  });
+  app.get("/checkpoints/:id/compare", async (request) => {
+    const { id } = runIdSchema.parse(request.params);
+    const { otherCheckpointId } = z
+      .strictObject({ otherCheckpointId: z.uuid() })
+      .parse(request.query);
+    const { base, left, right } = await compareCheckpoints(
+      db,
+      localOwnerId,
+      id,
+      otherCheckpointId,
+    );
+    const before = await store.load(left);
+    const after =
+      left.digest === right.digest ? before : await store.load(right);
+    return {
+      base: checkpointSummary(base),
+      left: checkpointSummary(left),
+      right: checkpointSummary(right),
+      changes: diffSnapshots(before, after),
+    };
   });
   app.get("/runs/:id/compare", async (request) => {
     const { id } = runIdSchema.parse(request.params);

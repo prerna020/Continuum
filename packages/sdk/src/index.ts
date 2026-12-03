@@ -9,6 +9,7 @@ import type {
 import type {
   AcceptedRun,
   Checkpoint,
+  CheckpointComparison,
   CheckpointSummary,
   Comparison,
   Entry,
@@ -227,6 +228,11 @@ export class ContinuumClient {
   };
 
   readonly checkpoints = {
+    compare: (id: string, otherCheckpointId: string, options?: ReadOptions) =>
+      this.request<CheckpointComparison>(
+        this.url(checkpointPath(id) + "/compare", { otherCheckpointId }),
+        options?.signal,
+      ),
     files: (id: string, options?: ReadOptions) =>
       this.request<{ checkpoint: CheckpointSummary; items: Entry[] }>(
         this.url(checkpointPath(id) + "/files"),
